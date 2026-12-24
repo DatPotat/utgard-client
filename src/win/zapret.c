@@ -3,6 +3,7 @@
 
 #include <strsafe.h>
 #include <tlhelp32.h>
+#include <stdlib.h>
 
 
 /* Directory of the running executable, with a trailing backslash.
@@ -105,6 +106,7 @@ int zapret_list(const wchar_t *dir, wchar_t names[][ZAPRET_NAME_MAX], int max)
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         if (_wcsnicmp(fd.cFileName, L"service", 7) == 0) continue;
+        if (wcslen(fd.cFileName) >= ZAPRET_NAME_MAX) continue;
         if (names && n < max) {
             StringCchCopyW(names[n], ZAPRET_NAME_MAX, fd.cFileName);
             strip_ext(names[n]);
@@ -173,7 +175,7 @@ static int winws_running(void)
     pe.dwSize = sizeof pe;
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, L"winws.exe") == 0) { found = 1; break; }
+            if (!_wcsicmp(pe.szExeFile, L"winws.exe") || !_wcsicmp(pe.szExeFile, L"winws2.exe")) { found = 1; break; }
         } while (Process32NextW(snap, &pe));
     }
 
@@ -267,9 +269,17 @@ int zapret_scan(const wchar_t *dir, zapret_info *out)
         return 0;
     }
 
-    StringCchPrintfW(probe, ZAPRET_PATH_MAX, L"%sbin\\winws.exe", base);
+    parse_version(base, out->version, 32);
+    if (!wcsncmp(out->version, L"2.", 2)) {
+        StringCchPrintfW(probe, ZAPRET_PATH_MAX, L"%slua", base);
+        if (!is_dir(probe)) {
+            StringCchCopyW(out->problem, 160, L"В папке zapret 2 нет каталога lua");
+            return 0;
+        }
+        StringCchPrintfW(probe, ZAPRET_PATH_MAX, L"%sbin\\winws2.exe", base);
+    } else StringCchPrintfW(probe, ZAPRET_PATH_MAX, L"%sbin\\winws.exe", base);
     if (!exists(probe)) {
-        StringCchCopyW(out->problem, 160, L"В папке нет bin\\winws.exe");
+        StringCchCopyW(out->problem, 160, L"В bin нет ядра winws для этой версии zapret");
         return 0;
     }
 
@@ -285,7 +295,6 @@ int zapret_scan(const wchar_t *dir, zapret_info *out)
         return 0;
     }
 
-    parse_version(base, out->version, 32);
     out->valid = 1;
     return 1;
 }
@@ -331,55 +340,36 @@ static void fail(wchar_t *err, size_t cap, const wchar_t *text)
     if (err && cap) StringCchCopyW(err, cap, text);
 }
 
-/* service.bat :game_switch_status — the flag file holds all / tcp / anything
-   else, and its absence means the game filter is off. */
-static void game_filter(const wchar_t *root, wchar_t *tcp, wchar_t *udp, size_t cap)
+int zapret_game_read(const wchar_t *dir, zap_game *game)
 {
-    static const wchar_t OFF[]   = L"12";
-    static const wchar_t RANGE[] = L"1024-65535";
-    wchar_t file[ZAPRET_PATH_MAX];
-    char    head[128];
-    char   *p;
-
-    StringCchCopyW(tcp, cap, OFF);
-    StringCchCopyW(udp, cap, OFF);
-
-    if (FAILED(StringCchPrintfW(file, ZAPRET_PATH_MAX,
-                                L"%sutils\\game_filter.enabled", root)))
-        return;
-    if (!read_head(file, head, sizeof head)) return;
-
-    for (p = head; *p && *p != '\r' && *p != '\n'; p++) { }
-    *p = '\0';
-    for (p = head; *p == ' ' || *p == '\t'; p++) { }
-
-    if (_stricmp(p, "all") == 0) {
-        StringCchCopyW(tcp, cap, RANGE);
-        StringCchCopyW(udp, cap, RANGE);
-    } else if (_stricmp(p, "tcp") == 0) {
-        StringCchCopyW(tcp, cap, RANGE);
-    } else {
-        StringCchCopyW(udp, cap, RANGE);
-    }
+    wchar_t path[ZAPRET_PATH_MAX];
+    char buf[2048];
+    return SUCCEEDED(StringCchPrintfW(path, ZAPRET_PATH_MAX, L"%s\\utils\\game_filter.enabled", dir)) &&
+           file_read_list(path, buf, sizeof buf) == 1 && zap_game_parse(buf, game);
 }
 
-/* Copy src to dst expanding the five variables the strategy files use and
-   removing caret escapes (one strategy carries --dpi-desync-fake-tls=^!).
-   Returns 0 if dst is too small. */
-static int expand(const wchar_t *src, const wchar_t *root,
-                  const wchar_t *gtcp, const wchar_t *gudp,
-                  wchar_t *dst, size_t cap)
+/* Use relative paths for v2: --chdir makes bin the working directory. */
+static int expand(const wchar_t *src, const wchar_t *root, int v2, const zap_game *game,
+                  const wchar_t *options, const wchar_t *profile, wchar_t *dst, size_t cap)
 {
-    struct { const wchar_t *name; const wchar_t *value; } var[5];
-    size_t n = 0;
-    int    i;
-
-    var[0].name = L"%BIN%";             var[0].value = NULL;  /* root + bin\  */
-    var[1].name = L"%LISTS%";           var[1].value = NULL;  /* root + lists\ */
-    var[2].name = L"%~dp0";             var[2].value = root;
-    var[3].name = L"%GameFilterTCP%";   var[3].value = gtcp;
-    var[4].name = L"%GameFilterUDP%";   var[4].value = gudp;
-
+    wchar_t tcp[512], udp[512], bin[ZAPRET_PATH_MAX], lists[ZAPRET_PATH_MAX];
+    const char *t = game->mode == GAME_ALL || game->mode == GAME_TCP ? game->tcp : "12";
+    const char *u = game->mode == GAME_ALL || game->mode == GAME_UDP ? game->udp : "12";
+    struct { const wchar_t *name; const wchar_t *value; } var[] = {
+        { L"%BIN%", v2 ? L".\\" : bin }, { L"%LISTS%", v2 ? L"..\\lists\\" : lists },
+        { L"%~dp0", root }, { L"%GameFilterTCP%", tcp }, { L"%GameFilterUDP%", udp },
+        { L"%GameFilter%", game->mode == GAME_UDP ? udp : tcp }, { L"%LUA%", L"..\\lua\\" },
+        { L"%YoutubeWSOptions%", options }, { L"%YoutubeWSProfile%", profile }
+    };
+    size_t i, n = 0;
+    if (!MultiByteToWideChar(CP_UTF8, 0, t, -1, tcp, 512) ||
+        !MultiByteToWideChar(CP_UTF8, 0, u, -1, udp, 512) ||
+        FAILED(StringCchPrintfW(bin, ZAPRET_PATH_MAX, L"%sbin\\", root)) ||
+        FAILED(StringCchPrintfW(lists, ZAPRET_PATH_MAX, L"%slists\\", root))) return 0;
+    if (v2) {
+        if (FAILED(StringCchCopyW(dst, cap, L"--chdir "))) return 0;
+        n = wcslen(dst);
+    }
     while (*src) {
         if (*src == L'^' && src[1]) {          /* caret escapes the next char */
             if (n + 1 >= cap) return 0;
@@ -388,25 +378,16 @@ static int expand(const wchar_t *src, const wchar_t *root,
             continue;
         }
 
-        for (i = 0; i < 5; i++) {
+        for (i = 0; i < ARRAYSIZE(var); i++) {
             size_t len = wcslen(var[i].name);
             if (_wcsnicmp(src, var[i].name, len) != 0) continue;
-
-            if (i <= 1) {
-                const wchar_t *tail = (i == 0) ? L"bin\\" : L"lists\\";
-                if (FAILED(StringCchCopyW(dst + n, cap - n, root))) return 0;
-                n += wcslen(root);
-                if (FAILED(StringCchCopyW(dst + n, cap - n, tail))) return 0;
-                n += wcslen(tail);
-            } else {
-                if (FAILED(StringCchCopyW(dst + n, cap - n, var[i].value))) return 0;
-                n += wcslen(var[i].value);
-            }
+            if (FAILED(StringCchCopyW(dst + n, cap - n, var[i].value))) return 0;
+            n += wcslen(var[i].value);
             src += len;
             break;
         }
-        if (i < 5) continue;
-
+        if (i < ARRAYSIZE(var)) continue;
+        if (*src == L'%') return 0;
         if (n + 1 >= cap) return 0;
         dst[n++] = *src++;
     }
@@ -424,11 +405,14 @@ int zapret_strategy_args(const wchar_t *dir, const wchar_t *strategy,
     static wchar_t  joined[ARGS_MAX];
     wchar_t         root[ZAPRET_PATH_MAX];
     wchar_t         bat[ZAPRET_PATH_MAX];
-    wchar_t         gtcp[16], gudp[16];
+    wchar_t         options[2048] = L"", profile[2048] = L"", version[32];
+    zap_game        game;
+    int             v2;
     wchar_t        *line, *next, *mark;
     size_t          n = 0, len;
 
-    if (!dir || !strategy || !out || cap == 0) return 0;
+    if (!dir || !strategy || !out || cap == 0 || !strategy[0] ||
+        wcspbrk(strategy, L"\\/:*?\"<>|") || wcslen(strategy) >= ZAPRET_NAME_MAX) return 0;
     out[0] = L'\0';
 
     if (FAILED(StringCchCopyW(root, ZAPRET_PATH_MAX, dir))) return 0;
@@ -438,12 +422,28 @@ int zapret_strategy_args(const wchar_t *dir, const wchar_t *strategy,
 
     if (FAILED(StringCchPrintfW(bat, ZAPRET_PATH_MAX, L"%s%s.bat", root, strategy)))
         return 0;
-    if (!read_head(bat, bytes, sizeof bytes)) return 0;
-    if (MultiByteToWideChar(CP_UTF8, 0, bytes, -1, text, 65536) == 0) return 0;
+    if (file_read(bat, bytes, sizeof bytes, NULL) != 1) return 0;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, -1, text, 65536) == 0) return 0;
 
-    mark = wcsstr(text, L"winws.exe\"");
-    if (!mark) return 0;
-    line = mark + wcslen(L"winws.exe\"");
+    parse_version(root, version, 32);
+    v2 = !wcsncmp(version, L"2.", 2);
+    mark = wcsstr(text, v2 ? L"winws2.exe\"" : L"winws.exe\"");
+    if (!mark || !zapret_game_read(root, &game)) return 0;
+    line = wcschr(mark, L'"') + 1;
+    if (v2) {
+        char setting[128], opt[2048], prof[2048];
+        const char *mode = NULL;
+        if (FAILED(StringCchPrintfW(bat, ZAPRET_PATH_MAX, L"%sutils\\youtube_ws.enabled", root))) return 0;
+        if (GetFileAttributesW(bat) != INVALID_FILE_ATTRIBUTES) {
+            if (file_read(bat, setting, sizeof setting, NULL) != 1) return 0;
+            mode = setting;
+        }
+        if (FAILED(StringCchPrintfW(bat, ZAPRET_PATH_MAX, L"%sservice.bat", root)) ||
+            file_read(bat, bytes, sizeof bytes, NULL) != 1 ||
+            !zap_ws(bytes, mode, opt, prof, sizeof opt) ||
+            !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, opt, -1, options, 2048) ||
+            !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, prof, -1, profile, 2048)) return 0;
+    }
 
     /* A trailing caret continues the command on the next line. */
     for (;;) {
@@ -465,44 +465,21 @@ int zapret_strategy_args(const wchar_t *dir, const wchar_t *strategy,
         memcpy(joined + n, line, len * sizeof(wchar_t));
         n += len;
 
-        if (!more || !eol) break;
+        if (!more) break;
+        if (!eol) return 0;
 
         *eol = keep;
         next = eol;
         while (*next == L'\r' || *next == L'\n') next++;
-        if (!*next) break;
+        if (!*next) return 0;
         line = next;
     }
     joined[n] = L'\0';
 
-    game_filter(root, gtcp, gudp, 16);
-    return expand(joined, root, gtcp, gudp, out, cap);
+    return n && expand(joined, root, v2, &game, options, profile, out, cap);
 }
 
 /* ---- the Windows service -------------------------------------------- */
-
-static void kill_winws(void)
-{
-    PROCESSENTRY32W pe;
-    HANDLE          snap;
-
-    snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-
-    pe.dwSize = sizeof pe;
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            HANDLE p;
-            if (_wcsicmp(pe.szExeFile, L"winws.exe") != 0) continue;
-            p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
-            if (!p) continue;
-            TerminateProcess(p, 1);
-            WaitForSingleObject(p, 2000);
-            CloseHandle(p);
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
-}
 
 /* Ask the service to stop, then wait for it whether or not the request was
    accepted: a service in START_PENDING refuses control codes but still ends
@@ -542,15 +519,39 @@ static int wait_gone(SC_HANDLE scm)
     return 0;
 }
 
+static int flowseal_service(SC_HANDLE svc)
+{
+    QUERY_SERVICE_CONFIGW *cfg;
+    DWORD size = 0;
+    int match = 0;
+    QueryServiceConfigW(svc, NULL, 0, &size);
+    if (!size || !(cfg = malloc(size))) return 0;
+    if (QueryServiceConfigW(svc, cfg, size, &size) && cfg->lpBinaryPathName) {
+        const wchar_t *path = cfg->lpBinaryPathName;
+        const wchar_t *end = *path == L'"' ? wcschr(++path, L'"') : wcschr(path, L' ');
+        static const wchar_t *const names[] = { L"\\bin\\winws.exe", L"\\bin\\winws2.exe" };
+        if (end) {
+            for (size_t i = 0; i < ARRAYSIZE(names); i++) {
+                size_t len = wcslen(names[i]);
+                if ((size_t)(end - path) > len && !_wcsnicmp(end - len, names[i], len))
+                    match = 1;
+            }
+        }
+    }
+    free(cfg);
+    return match;
+}
+
 static int remove_service(SC_HANDLE scm)
 {
     SC_HANDLE svc;
     int       ok = 1;
 
     svc = OpenServiceW(scm, L"zapret",
-                       SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
+                       SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | DELETE);
     if (!svc) return GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
 
+    if (!flowseal_service(svc)) { CloseServiceHandle(svc); return 0; }
     stop_and_wait(svc);
     if (!DeleteService(svc) && GetLastError() != ERROR_SERVICE_MARKED_FOR_DELETE)
         ok = 0;
@@ -571,10 +572,36 @@ int zapret_service_remove(wchar_t *err, size_t errcap)
 
     ok = remove_service(scm);
     CloseServiceHandle(scm);
-    kill_winws();
 
     if (!ok) fail(err, errcap, L"Не удалось удалить службу zapret");
     return ok;
+}
+
+/* Seed missing user files just as service.bat does. CREATE_NEW cannot
+   overwrite a list the user created concurrently. */
+static int seed_lists(const wchar_t *root)
+{
+    static const struct { const wchar_t *name; const char *contents; } files[] = {
+        { L"ipset-exclude-user.txt", "203.0.113.113/32\r\n" },
+        { L"list-general-user.txt", "domain.example.abc\r\n" },
+        { L"list-exclude-user.txt", "domain.example.abc\r\n" }
+    };
+    for (size_t i = 0; i < ARRAYSIZE(files); i++) {
+        wchar_t path[ZAPRET_PATH_MAX];
+        DWORD n = (DWORD)strlen(files[i].contents), written;
+        HANDLE h;
+        int ok;
+        if (FAILED(StringCchPrintfW(path, ZAPRET_PATH_MAX, L"%slists\\%s", root, files[i].name))) return 0;
+        h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_FILE_EXISTS) continue;
+            return 0;
+        }
+        ok = WriteFile(h, files[i].contents, n, &written, NULL) && written == n;
+        CloseHandle(h);
+        if (!ok) { DeleteFileW(path); return 0; }
+    }
+    return 1;
 }
 
 int zapret_service_install(const wchar_t *dir, const wchar_t *strategy,
@@ -598,25 +625,28 @@ int zapret_service_install(const wchar_t *dir, const wchar_t *strategy,
     if (len && root[len - 1] != L'\\' &&
         FAILED(StringCchCatW(root, ZAPRET_PATH_MAX, L"\\"))) return 0;
 
-    if (FAILED(StringCchPrintfW(bin_path, ARGS_MAX, L"\"%sbin\\winws.exe\" %s",
-                                root, args))) {
+    if (FAILED(StringCchPrintfW(bin_path, ARGS_MAX, L"\"%sbin\\%s\" %s",
+                                root, !wcsncmp(args, L"--chdir ", 8) ? L"winws2.exe" : L"winws.exe", args))) {
         fail(err, errcap, L"Слишком длинная командная строка стратегии");
         return 0;
     }
 
+    if (!seed_lists(root)) {
+        fail(err, errcap, L"Не удалось подготовить списки zapret");
+        return 0;
+    }
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
     if (!scm) {
         fail(err, errcap, L"Нет прав на создание службы");
         return 0;
     }
 
-    /* Replace whatever was installed before, as service.bat does. */
+    /* Replace the Flowseal service only. */
     if (!remove_service(scm)) {
         CloseServiceHandle(scm);
         fail(err, errcap, L"Прежняя служба zapret не удалилась");
         return 0;
     }
-    kill_winws();
 
     if (!wait_gone(scm)) {
         CloseServiceHandle(scm);
@@ -680,15 +710,20 @@ int zapret_service_restart(wchar_t *err, size_t errcap)
     }
 
     svc = OpenServiceW(scm, L"zapret",
-                       SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS);
+                       SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
     if (!svc) {
         CloseServiceHandle(scm);
         fail(err, errcap, L"Служба zapret не установлена");
         return 0;
     }
 
+    if (!flowseal_service(svc)) {
+        fail(err, errcap, L"Служба zapret не относится к сборке Flowseal");
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return 0;
+    }
     stop_and_wait(svc);
-    kill_winws();
 
     if (StartServiceW(svc, 0, NULL)) ok = 1;
     else fail(err, errcap, L"Служба не запустилась");

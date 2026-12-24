@@ -1,6 +1,6 @@
 /* Integration test: only loopback sockets. No TUN or machine proxy changes.
    Usage: pac-bridge-test.exe <sing-box.exe> (run from a disposable directory).
-   Link pac.c pacbridge.c net.c with winhttp ws2_32 bcrypt iphlpapi. */
+   See tests/windows.sh for the complete link command. */
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "pacbridge.h"

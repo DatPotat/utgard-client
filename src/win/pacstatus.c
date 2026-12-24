@@ -26,6 +26,7 @@ void pacstatus_writer(HANDLE file, unsigned active_count)
     status_file = file;
     ZeroMemory(&status, sizeof status);
     status.magic = PAC_STATUS_MAGIC;
+    status.helper_pid = GetCurrentProcessId();
     status.version = PAC_STATUS_VERSION;
     status.active_count = active_count;
     publish();

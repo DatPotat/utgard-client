@@ -286,41 +286,33 @@ static int util_path(const wchar_t *dir, const wchar_t *tail,
 
 zapret_game_mode zapret_game_get(const wchar_t *dir)
 {
-    wchar_t path[ZAPRET_PATH_MAX];
-    char    buf[64];
-    char   *p;
-
-    if (!util_path(dir, L"utils\\game_filter.enabled", path, ZAPRET_PATH_MAX))
-        return GAME_OFF;
-    if (!file_read(path, buf, sizeof buf, NULL)) return GAME_OFF;
-
-    for (p = buf; *p && *p != '\r' && *p != '\n'; p++) { }
-    *p = '\0';
-    for (p = buf; *p == ' ' || *p == '\t'; p++) { }
-
-    if (_stricmp(p, "all") == 0) return GAME_ALL;
-    if (_stricmp(p, "tcp") == 0) return GAME_TCP;
-    if (_stricmp(p, "udp") == 0) return GAME_UDP;
-    return GAME_OFF;
+    zap_game game;
+    return zapret_game_read(dir, &game) ? game.mode : GAME_OFF;
 }
 
 int zapret_game_set(const wchar_t *dir, zapret_game_mode mode)
 {
     wchar_t path[ZAPRET_PATH_MAX], utils[ZAPRET_PATH_MAX];
-
-    if (!util_path(dir, L"utils", utils, ZAPRET_PATH_MAX)) return 0;
+    char buf[2048];
+    const char *word = mode == GAME_ALL ? "all" : mode == GAME_TCP ? "tcp" :
+                       mode == GAME_UDP ? "udp" : "disabled";
+    zap_game game;
+    if (!util_path(dir, L"utils", utils, ZAPRET_PATH_MAX) ||
+        !util_path(dir, L"bin\\winws2.exe", path, ZAPRET_PATH_MAX)) return 0;
     CreateDirectoryW(utils, NULL);
-    if (!util_path(dir, L"utils\\game_filter.enabled", path, ZAPRET_PATH_MAX))
-        return 0;
-
-    if (mode == GAME_OFF) {
-        DeleteFileW(path);
-        return 1;
+    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES ||
+        (util_path(dir, L"utils\\game_filter.enabled", path, ZAPRET_PATH_MAX) &&
+         file_read(path, buf, sizeof buf, NULL) == 1 && strstr(buf, "mode="))) {
+        if (!zapret_game_read(dir, &game) ||
+            FAILED(StringCchPrintfA(buf, sizeof buf, "mode=%s\r\ntcp=%s\r\nudp=%s\r\n",
+                                    word, game.tcp, game.udp))) return 0;
+    } else if (FAILED(StringCchPrintfA(buf, sizeof buf, "%s\r\n", word))) return 0;
+    else if (mode == GAME_OFF) {
+        return util_path(dir, L"utils\\game_filter.enabled", path, ZAPRET_PATH_MAX) &&
+               (DeleteFileW(path) || GetLastError() == ERROR_FILE_NOT_FOUND);
     }
-    {
-        const char *word = mode == GAME_ALL ? "all\r\n" : mode == GAME_TCP ? "tcp\r\n" : "udp\r\n";
-        return file_write(path, word, strlen(word));
-    }
+    return util_path(dir, L"utils\\game_filter.enabled", path, ZAPRET_PATH_MAX) &&
+           file_write(path, buf, strlen(buf));
 }
 
 /* ---- ipset filter ---------------------------------------------------- */

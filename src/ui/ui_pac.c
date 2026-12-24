@@ -24,6 +24,14 @@ typedef struct {
 /* After a failed automatic refresh, not before (as for the subscription). */
 static long long pac_retry;
 
+int g_pac_refresh_failed;
+
+static void wipe_text(char *text)
+{
+    if (text) SecureZeroMemory(text, strlen(text));
+    free(text);
+}
+
 static int is_url(const wchar_t *s)
 { return !_wcsnicmp(s, L"https://", 8) || !_wcsnicmp(s, L"http://", 7); }
 
@@ -66,7 +74,9 @@ static int read_source(const pac_task *task, char **text, size_t *length,
     if (is_url(task->source)) return net_fetch_pac(task->source, text, length, err, cap);
     *text = (char *)malloc(PAC_MAX + 1);
     if (!*text || file_read(task->source, *text, PAC_MAX + 1, length) != 1) {
-        free(*text); *text = NULL;
+        if (*text) SecureZeroMemory(*text, PAC_MAX + 1);
+        free(*text);
+        *text = NULL;
         StringCchCopyW(err, cap, L"Не удалось прочитать PAC целиком (не более 4 МиБ)");
         return 0;
     }
@@ -98,18 +108,18 @@ static void work_pac_auto(long_job *j, pac_task *task)
         check = pac_open(text, length, err, 256);
         if (!check || pac_query(check, L"https://example.com/", &error) < 0) {
             pac_close(check);
-            free(text);
+            wipe_text(text);
             task->failed++;
             continue;
         }
         pac_close(check);
-        if (strlen(item->text) == length && !memcmp(item->text, text, length)) { free(text); continue; }
-        free(item->text);
+        if (strlen(item->text) == length && !memcmp(item->text, text, length)) { wipe_text(text); continue; }
+        wipe_text(item->text);
         item->text = text;
         task->changed++;
     }
     if (task->changed && !pacstore_save(&store)) { task->changed = 0; task->failed++; }
-    if (task->changed && task->vpn_on) task->reloaded = pacproc_reload(&store);
+    if (task->changed && task->vpn_on) task->reloaded = vpn_reload_scripts(&store);
     pacstore_free(&store);
 }
 
@@ -168,14 +178,16 @@ static void work_pac(long_job *j)
             store.items[store.count++] = replacement;
         } else {
             replacement.enabled = store.items[task->index].enabled;
-            free(store.items[task->index].text);
+            task->reloaded = !replacement.enabled;
+            wipe_text(store.items[task->index].text);
             store.items[task->index] = replacement;
         }
         replacement.text = NULL;
     } else if (task->op == PAC_OP_TOGGLE) {
         store.items[task->index].enabled = !store.items[task->index].enabled;
     } else if (task->op == PAC_OP_DELETE) {
-        free(store.items[task->index].text);
+        task->reloaded = !store.items[task->index].enabled;
+        wipe_text(store.items[task->index].text);
         for (i = task->index; i + 1 < store.count; i++) store.items[i] = store.items[i + 1];
         ZeroMemory(&store.items[--store.count], sizeof store.items[0]);
     }
@@ -185,11 +197,11 @@ static void work_pac(long_job *j)
     }
     /* A running helper takes a new non-empty set in place. From or to no
        enabled PAC the sing-box config itself changes: that needs a reconnect. */
-    if (task->vpn_on) task->reloaded = pacproc_reload(&store);
+    if (task->vpn_on && !task->reloaded) task->reloaded = vpn_reload_scripts(&store);
     j->ok = 1;
 done:
     pac_close(check);
-    free(replacement.text);
+    wipe_text(replacement.text);
     pacstore_free(&store);
 }
 
@@ -199,12 +211,13 @@ static void done_pac(HWND hwnd, long_job *j)
     if (task && task->op == PAC_OP_AUTO) {
         /* Like the subscription: success restarts the interval, a failure
            retries in 15 minutes; the stored copies keep working meanwhile. */
+        g_pac_refresh_failed = task->failed;
         if (task->failed) pac_retry = _time64(NULL) + 15 * 60;
         else {
             settings_load(&g_set);
             g_set.pac_last = _time64(NULL);
-            settings_save(&g_set);
-            pac_retry = 0;
+            g_pac_refresh_failed = !settings_save(&g_set);
+            pac_retry = g_pac_refresh_failed ? _time64(NULL) + 900 : 0;
         }
         if (task->changed) {
             pac_reload();
@@ -243,7 +256,11 @@ void pac_auto_check(HWND hwnd)
     if (pac_retry && now < pac_retry) return;
     settings_load(&g_set);
     if (g_set.pac_last && now < g_set.pac_last + (long long)settings_sub_hours[g_set.sub_interval] * 3600) return;
-    if (!pacstore_load(&store)) return;
+    if (!pacstore_load(&store)) {
+        g_pac_refresh_failed = 1;
+        pac_retry = now + 900;
+        return;
+    }
     for (i = 0; i < store.count; i++)
         if (store.items[i].enabled && is_url(store.items[i].source)) urls++;
     pacstore_free(&store);
@@ -281,7 +298,7 @@ void pac_add_url(HWND hwnd)
     pac_task task;
     ZeroMemory(&task, sizeof task);
     task.op = PAC_OP_ADD;
-    if (!ask_string(hwnd, L"PAC по URL", L"Адрес HTTP(S) файла PAC", L"", task.source, 2048)) return;
+    if (!ask_string(hwnd, L"PAC по URL", L"Адрес HTTPS файла PAC", L"", task.source, 2048)) return;
     if (_wcsnicmp(task.source, L"https://", 8)) {
         problem(hwnd, L"PAC по URL принимается только по HTTPS");
         return;

@@ -15,8 +15,7 @@ typedef struct {
     int count;
 } pac_store;
 
-/* Missing file = an empty store. Malformed file is an error, never silently
-   treated as DIRECT. The loader accepts the original one-item format. */
+/* Read per-item DPAPI files, migrating the legacy format 3 store once. */
 int pacstore_load(pac_store *s);
 int pacstore_save(const pac_store *s);
 void pacstore_free(pac_store *s);

@@ -6,7 +6,10 @@
 
 /* State owned by this file (declared in ui.h). */
 int g_sub_busy;
-long long g_sub_retry;   /* after a failed automatic refresh, not before */
+int g_sub_failed;
+static long long retry;
+static char sources[PROFILES_MAX][PROFILE_SRC];
+static int pending;
 
 /* Runs off the UI thread and does nothing but fetch: everything that parses
    the answer happens back on the UI thread, in already-tested code. */
@@ -14,175 +17,147 @@ static DWORD WINAPI sub_thread(LPVOID param)
 {
     sub_job *job = (sub_job *)param;
 
-    job->ok = net_fetch(job->url, &job->body, &job->len, job->err, 256);
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, job->url, -1, NULL, 0, NULL, NULL);
+    if (!bytes || bytes > PROFILE_SRC)
+        StringCchCopyW(job->err, 256, L"Некорректный или слишком длинный адрес подписки");
+    else job->ok = net_fetch(job->url, &job->body, &job->len, job->err, 256);
     PostMessageW(job->hwnd, WM_APP_SUB_DONE, 0, (LPARAM)job);
     return 0;
 }
 
-/* Replace the profiles that came from this subscription, leave every other
-   profile alone, and try to keep the same one active. */
-int subscription_apply(HWND hwnd, const wchar_t *url,
-                       const char *body, size_t len, int silent)
+/* The UI owns the queue. Never replace a live profile behind sing-box. */
+static int apply(HWND hwnd, sub_job *job)
 {
-    static link_profile  fetched[PROFILES_MAX];
-    static profile_entry keep[PROFILES_MAX];
-    char         url8[PROFILE_SRC];
-    char         err[256];
-    wchar_t      msg[320];
-    link_profile was_active;
-    int          had_active, n, skipped = 0, i, kept = 0, added = 0, dropped = 0;
-
-    if (WideCharToMultiByte(CP_UTF8, 0, url, -1, url8, (int)sizeof url8,
-                            NULL, NULL) == 0) {
-        problem(hwnd, L"Слишком длинный адрес подписки");
-        return 0;
-    }
-
-    n = link_parse_subscription(body, len, fetched, PROFILES_MAX, &skipped,
-                                err, sizeof err);
+    static link_profile fetched[PROFILES_MAX + 1];
+    static profile_store next;
+    char url[PROFILE_SRC], err[256] = { 0 };
+    int skipped = 0, ok = 0, merged;
+    int n = link_parse_subscription(job->body, job->len, fetched, PROFILES_MAX + 1,
+                                    &skipped, err, sizeof err);
     if (n <= 0) {
-        /* The profiles are left untouched either way; an automatic refresh
-           that met an error page just tries again later, without a window. */
-        if (!silent) {
-            to_wide(err, msg, 320);
+        to_wide(err, job->err, 256);
+    } else if (!WideCharToMultiByte(CP_UTF8, 0, job->url, -1, url, sizeof url, NULL, NULL)) {
+        StringCchCopyW(job->err, 256, L"Слишком длинный адрес подписки");
+    } else if (!(merged = profiles_merge(&g_prof, url, fetched, n, g_vpn_on, &next))) {
+        StringCchPrintfW(job->err, 256, L"Подписка не помещается. Лимит — %d серверов. Список не изменён.", PROFILES_MAX);
+    } else if (merged < 0) {
+        StringCchCopyW(job->err, 256, L"Работающий сервер изменился. Обновите подписку после отключения VPN.");
+    } else if (!profiles_save(&next)) {
+        StringCchCopyW(job->err, 256, L"Не удалось сохранить подписку. Список не изменён.");
+    } else {
+        g_prof = next;
+        profiles_reload();
+        ok = 1;
+        if (skipped && !job->silent) {
+            wchar_t msg[128];
+            StringCchPrintfW(msg, 128, L"Пропущено неподдерживаемых или неверных записей: %d", skipped);
             problem(hwnd, msg);
         }
-        SecureZeroMemory(fetched, sizeof fetched);
+    }
+    SecureZeroMemory(url, sizeof url);
+    SecureZeroMemory(fetched, sizeof fetched);
+    SecureZeroMemory(&next, sizeof next);
+    return ok;
+}
+
+static int fetch(HWND hwnd, const wchar_t *url, int silent)
+{
+    sub_job *job = (sub_job *)calloc(1, sizeof *job);
+    HANDLE thread;
+    if (!job) return 0;
+    job->hwnd = hwnd;
+    job->silent = silent;
+    StringCchCopyW(job->url, 2048, url);
+    thread = CreateThread(NULL, 0, sub_thread, job, 0, NULL);
+    if (!thread) {
+        SecureZeroMemory(job, sizeof *job);
+        free(job);
         return 0;
     }
-
-    had_active = (g_prof.active >= 0 && g_prof.active < g_prof.count);
-    if (had_active) was_active = g_prof.items[g_prof.active].link;
-
-    /* One subscription at a time: everything that came from a subscription is
-       replaced, everything added by hand survives. Keeping profiles from a
-       previous subscription would leave orphans nothing can ever refresh. */
-    for (i = 0; i < g_prof.count; i++)
-        if (g_prof.items[i].source[0] == '\0')
-            keep[kept++] = g_prof.items[i];
-
-    memset(&g_prof.items, 0, sizeof g_prof.items);
-    memcpy(g_prof.items, keep, (size_t)kept * sizeof keep[0]);
-    g_prof.count = kept;
-
-    for (i = 0; i < n; i++) {
-        if (g_prof.count >= PROFILES_MAX) { dropped = n - i; break; }
-        /* The kept manual profiles may already describe one of these servers,
-           and a subscription can repeat itself. Either way, no second copy. */
-        if (profile_duplicate(&fetched[i]) >= 0) continue;
-        memset(&g_prof.items[g_prof.count], 0, sizeof g_prof.items[0]);
-        g_prof.items[g_prof.count].link = fetched[i];
-        StringCchCopyA(g_prof.items[g_prof.count].source, PROFILE_SRC, url8);
-        g_prof.count++;
-        added++;
-    }
-
-    StringCchCopyA(g_prof.subscription, PROFILE_SRC, url8);
-
-    g_prof.active = g_prof.count ? 0 : -1;
-    if (had_active) {
-        for (i = 0; i < g_prof.count; i++) {
-            const link_profile *o = &g_prof.items[i].link;
-            /* The same server and credentials: the same profile, even if
-               the refresh changed a setting. WireGuard keys are part of the
-               credentials - several WG profiles can share one server. */
-            if (o->proto == was_active.proto && o->port == was_active.port &&
-                strcmp(o->server, was_active.server) == 0 &&
-                strcmp(o->uuid, was_active.uuid) == 0 &&
-                strcmp(o->password, was_active.password) == 0 &&
-                strcmp(o->wg_private_key, was_active.wg_private_key) == 0 &&
-                strcmp(o->wg_peer_key, was_active.wg_peer_key) == 0) {
-                g_prof.active = i;
-                break;
-            }
-        }
-    }
-
-    if (!profiles_save(&g_prof))
-        problem(hwnd, L"Подписка загружена, но сохранить её не удалось");
-
-    /* Skipped lines are routine - panels carry protocols we do not support -
-       so the count in the header is enough. A full list is worth a warning. */
-    if (dropped && !silent) {
-        StringCchPrintfW(msg, 320,
-                         L"Загружено серверов: %d, ещё %d не поместилось — "
-                         L"список заполнен.", added, dropped);
-        problem(hwnd, msg);
-    }
-    (void)skipped;
-
-    /* Credentials passed through these; wipe them like the profiles. */
-    SecureZeroMemory(fetched, sizeof fetched);
-    SecureZeroMemory(keep, sizeof keep);
-    SecureZeroMemory(&was_active, sizeof was_active);
-
-    profiles_reload();
-    ping_start(hwnd);
-    exc_check_start(hwnd);
+    CloseHandle(thread);
+    g_sub_busy = 1;
     layout(hwnd);
     return 1;
 }
 
-void act_subscription(HWND hwnd)
+static void refresh_next(HWND hwnd)
 {
-    wchar_t  url[2048];
-    sub_job *job;
-    HANDLE   th;
-
-    /* A job may be switching profiles by index: no renumbering meanwhile. */
-    if (g_sub_busy || g_busy) return;
-
-    /* The field starts empty: the old address stays in use until a new one
-       is entered, and is not put in front of the user. */
-    if (!ask_string(hwnd, L"Подписка",
-                    L"Адрес подписки — серверы из неё будут обновляться целиком, "
-                    L"добавленные вручную останутся",
-                    NULL, url, 2048))
-        return;
-
-    job = (sub_job *)calloc(1, sizeof *job);
-    if (!job) { problem(hwnd, L"Не хватило памяти"); return; }
-    job->hwnd = hwnd;
-    StringCchCopyW(job->url, 2048, url);
-
-    th = CreateThread(NULL, 0, sub_thread, job, 0, NULL);
-    if (!th) {
-        free(job);
-        problem(hwnd, L"Не удалось запустить загрузку");
-        return;
+    while (pending) {
+        wchar_t url[2048];
+        int ok;
+        to_wide(sources[--pending], url, 2048);
+        SecureZeroMemory(sources[pending], PROFILE_SRC);
+        ok = fetch(hwnd, url, 1);
+        SecureZeroMemory(url, sizeof url);
+        if (ok) return;
+        g_sub_failed = 1;
     }
-    CloseHandle(th);
-
-    g_sub_busy = 1;
-    layout(hwnd);
+    if (!g_sub_failed) {
+        settings_load(&g_set);
+        g_set.sub_last = _time64(NULL);
+        if (!settings_save(&g_set)) g_sub_failed = 1;
+    }
+    retry = g_sub_failed ? _time64(NULL) + 900 : 0;
+    g_sub_busy = 0;
 }
 
-/* Refresh the subscription on its own once the chosen interval has passed.
-   Called from a one-minute timer and once at startup. */
+void sub_done(HWND hwnd, sub_job *job)
+{
+    int ok = job->ok && apply(hwnd, job);
+    if (job->silent) {
+        if (!ok) g_sub_failed = 1;
+        refresh_next(hwnd);
+    } else {
+        if (!ok) problem(hwnd, job->err);
+        g_sub_busy = 0;
+        if (ok && g_prof.count && !g_set.sub_last) {
+            settings_load(&g_set);
+            if (!g_set.sub_last) {
+                g_set.sub_last = _time64(NULL);
+                if (!settings_save(&g_set)) g_sub_failed = 1;
+            }
+        }
+    }
+    if (job->body) SecureZeroMemory(job->body, job->len);
+    free(job->body);
+    SecureZeroMemory(job, sizeof *job);
+    free(job);
+    if (!g_sub_busy) {
+        ping_start(hwnd);
+        exc_check_start(hwnd);
+        layout(hwnd);
+    }
+}
+
+void act_subscription(HWND hwnd)
+{
+    wchar_t url[2048];
+    if (g_sub_busy || g_busy || g_installing) return;
+    if (ask_string(hwnd, L"Подписка",
+                   L"Введите адрес. Повторный ввод обновит только эту подписку.",
+                   NULL, url, 2048) && !g_sub_busy && !g_busy && !fetch(hwnd, url, 0))
+        problem(hwnd, L"Не удалось запустить загрузку");
+    SecureZeroMemory(url, sizeof url);
+}
+
 void sub_auto_check(HWND hwnd)
 {
-    sub_job  *job;
-    HANDLE    th;
+    int i, k;
     long long now = _time64(NULL);
-    long long due;
-
-    if (g_sub_busy || g_busy || !g_prof.subscription[0]) return;   /* next tick */
-    if (g_sub_retry && now < g_sub_retry) return;
-
+    if (g_sub_busy || g_busy || g_modal || g_installing || now < retry) return;
     settings_load(&g_set);
-    due = g_set.sub_last + (long long)settings_sub_hours[g_set.sub_interval] * 3600;
-    if (g_set.sub_last && now < due) return;
-
-    job = (sub_job *)calloc(1, sizeof *job);
-    if (!job) return;
-    job->hwnd   = hwnd;
-    job->silent = 1;
-    to_wide(g_prof.subscription, job->url, 2048);
-
-    th = CreateThread(NULL, 0, sub_thread, job, 0, NULL);
-    if (!th) { free(job); return; }
-    CloseHandle(th);
-
-    g_sub_busy = 1;
-    layout(hwnd);
+    if (g_set.sub_last && now < g_set.sub_last + (long long)settings_sub_hours[g_set.sub_interval] * 3600) return;
+    for (i = 0; i < g_prof.count; i++) {
+        const char *url = g_prof.items[i].source;
+        if (!url[0]) continue;
+        for (k = 0; k < pending; k++)
+            if (!strcmp(url, sources[k])) break;
+        if (k == pending) {
+            StringCchCopyA(sources[pending], PROFILE_SRC, url);
+            pending++;
+        }
+    }
+    if (!pending) return;
+    g_sub_failed = 0;
+    refresh_next(hwnd);
 }

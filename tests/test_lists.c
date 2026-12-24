@@ -51,5 +51,19 @@ int main(void)
           !strcmp(out, "ru\r\n"));
 
     CHECK(!lists_build_text("example.com\n", out, 8, &st));    /* output does not fit */
+    CHECK(lists_normalize("HTTPS://Example.Com.:8443/watch", out, sizeof out) == 1 &&
+          !strcmp(out, "example.com"));
+    CHECK(lists_normalize("https://example.com?x=1", out, sizeof out) == 1 && !strcmp(out, "example.com"));
+    CHECK(lists_normalize("999.1.1.1", out, sizeof out) < 0);
+    CHECK(lists_normalize("192.168.1.1/99", out, sizeof out) < 0);
+    CHECK(lists_normalize("a.test:65536", out, sizeof out) < 0);
+    {
+        int i;
+        for (i = 0; i <= LIST_MAX; i++) memcpy(out + i * 4, "a.b\n", 4);
+        out[i * 4] = 0;
+        CHECK(!lists_fits(out));
+        out[LIST_MAX * 4] = 0;
+        CHECK(lists_fits(out));
+    }
     return DONE("lists");
 }

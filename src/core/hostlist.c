@@ -164,6 +164,7 @@ int hostlist_add(const char *text, const char *paste, int zapret,
     int         n = 0, i;
 
     memset(pv, 0, sizeof *pv);
+    if (!lists_fits(text)) return 0;
     for (p = text; p && *p && n < LIST_MAX;) {
         p = next_line(p, buf, sizeof buf);
         if (buf[0] && key_of(buf, zapret, key, sizeof key) == 1) copy_bounded(set[n++], LIST_ENTRY_MAX, key);
@@ -180,7 +181,10 @@ int hostlist_add(const char *text, const char *paste, int zapret,
     }
     for (p = paste; p && *p;) {
         int r, dup = 0;
+        size_t length = strcspn(p, "\n");
+        if (length && p[length - 1] == '\r') length--;
         p = next_line(p, buf, sizeof buf);
+        if (length >= sizeof buf) { note_bad(pv, buf); continue; }
         if (!buf[0]) continue;
         r = key_of(buf, zapret, key, sizeof key);
         if (r == 0) continue;

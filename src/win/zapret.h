@@ -26,7 +26,7 @@ int zapret_list(const wchar_t *dir, wchar_t names[][ZAPRET_NAME_MAX], int max);
 
 typedef enum {
     ZAPRET_OFF = 0,
-    ZAPRET_STANDALONE,   /* winws.exe started by a strategy .bat */
+    ZAPRET_STANDALONE,   /* winws[2].exe started by a strategy .bat */
     ZAPRET_SERVICE       /* installed as the Windows service "zapret" */
 } zapret_mode;
 
@@ -47,7 +47,7 @@ void zapret_status_read(zapret_status *out);
 int zapret_service_install(const wchar_t *dir, const wchar_t *strategy,
                            wchar_t *err, size_t errcap);
 
-/* Stop and delete the service, then terminate any stray winws.exe.
+/* Stop and delete the service. Leave independent processes alone.
    After this nothing starts at boot. */
 int zapret_service_remove(wchar_t *err, size_t errcap);
 
@@ -75,7 +75,8 @@ int zapret_exclude_patch(const wchar_t *dir, const char ips[][16], int count,
    Descriptions shown in the UI are the author's own words from the project
    README; the mechanics below were read out of service.bat. */
 
-typedef enum { GAME_OFF = 0, GAME_ALL, GAME_TCP, GAME_UDP } zapret_game_mode;
+#include "zapsettings.h"
+int zapret_game_read(const wchar_t *dir, zap_game *game);
 
 /* utils\game_filter.enabled: absent means off, otherwise all / tcp / udp. */
 zapret_game_mode zapret_game_get(const wchar_t *dir);

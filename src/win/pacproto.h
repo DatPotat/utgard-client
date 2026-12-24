@@ -3,6 +3,7 @@
 
 #include <windows.h>
 
+#define PACPROC_PIPE L"\\\\.\\pipe\\utgard-pac-%lu"
 #define PACPROC_MAGIC 0x50414332u
 /* A new set of scripts for a running helper: pacproc_init with this magic,
    then the scripts exactly as at start. */

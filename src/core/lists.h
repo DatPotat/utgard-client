@@ -23,6 +23,7 @@ typedef struct {
 /* Turn the host list into the rule-set source JSON that sing-box compiles.
    Text in, text out: the caller owns all file access, which keeps this module
    testable and keeps non-ASCII paths a Win32 problem rather than a libc one. */
+int lists_fits(const char *text);
 int lists_build_text(const char *in, char *out, size_t outcap, lists_stats *st);
 
 /* Clean a list in memory: drop exact repeats, drop subdomains a parent already

@@ -131,10 +131,21 @@ pac_script *pac_open(const char *text, size_t length, wchar_t *err, size_t cap)
     p = (pac_script *)calloc(1, sizeof *p);
     if (!p) { WSACleanup(); goto fail; }
     p->listener = INVALID_SOCKET;
-    p->text = (char *)malloc(length);
-    if (!p->text) goto fail;
-    memcpy(p->text, text, length);
-    p->length = length;
+    /* WinHTTP can discard SOCKS5 before returning its result. Classify the
+       answer in the same isolated JS engine, before WinHTTP parses it.
+       The marker is never dialled. Do not edit the stored script. */
+    {
+        static const char classify[] =
+            "\n;FindProxyForURL=(function(original){return function(url,host){"
+            "var answer=original(url,host);"
+            "return /(^|;)\\s*(PROXY|HTTP|SOCKS5?)\\s+[^;\\s]+/i.test(answer)"
+            "?'PROXY 127.0.0.1:1':answer;};})(FindProxyForURL);\n";
+        p->length = length + sizeof classify - 1;
+        p->text = (char *)malloc(p->length);
+        if (!p->text) goto fail;
+        memcpy(p->text, text, length);
+        memcpy(p->text + length, classify, sizeof classify - 1);
+    }
     if (BCryptGenRandom(NULL, random, sizeof random, BCRYPT_USE_SYSTEM_PREFERRED_RNG)) goto fail;
     for (i = 0; i < sizeof random; i++) snprintf(p->token + i * 2, 3, "%02x", random[i]);
     p->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -219,6 +230,7 @@ void pac_close(pac_script *p)
     if (p->listener != INVALID_SOCKET) closesocket(p->listener);
     if (p->session) WinHttpCloseHandle(p->session);
     if (p->stop) CloseHandle(p->stop);
+    if (p->text) SecureZeroMemory(p->text, p->length);
     free(p->text);
     free(p);
     WSACleanup();

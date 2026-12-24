@@ -584,7 +584,7 @@ int singbox_compile_list(wchar_t *msg, size_t cap)
     if (!singbox_exe(exe, MAX_PATH * 2))
         return say(msg, cap, L"Не удалось определить расположение sing-box");
     if (FAILED(StringCchPrintfW(cmd, 2048,
-            L"\"%s\" --disable-color rule-set compile \"list\\general.json\" -o \"list\\general.srs\"",
+            L"\"%s\" --disable-color rule-set compile \"list\\general.json\" -o \"list\\general.next.srs\"",
             exe)))
         return say(msg, cap, L"Слишком длинный путь");
 

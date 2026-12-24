@@ -239,6 +239,10 @@ void hl_layout(const RECT *c, void (*place)(HWND, int, int, int, int))
     ShowWindow(g_hl_clear, list_mode && g_chk_n ? SW_SHOW : SW_HIDE);
     ShowWindow(g_hl_move,  list_mode && g_chk_n ? SW_SHOW : SW_HIDE);
     ShowWindow(g_hl_undo,  list_mode && !g_chk_n && g_undo_text ? SW_SHOW : SW_HIDE);
+    EnableWindow(g_hl_add_ok, !g_busy);
+    EnableWindow(g_hl_del, !g_busy);
+    EnableWindow(g_hl_move, !g_busy);
+    EnableWindow(g_hl_undo, !g_busy);
     EnableWindow(g_h_save, !g_busy && SendMessageW(g_hedit, EM_GETMODIFY, 0, 0));
 }
 
@@ -459,20 +463,21 @@ static void move_checked(HWND hwnd)
         return;
     }
 
-    rd = file_read(path, target, LIST_TEXT_MAX, NULL);
+    rd = file_read_list(path, target, LIST_TEXT_MAX);
     if (rd == FILE_READ_PARTIAL) { problem(hwnd, L"Список-получатель слишком велик"); return; }
-    if (!rd) target[0] = 0;
+    if (!rd) { problem(hwnd, L"Не удалось прочитать список-получатель"); return; }
     if (!hostlist_add(target, g_u8p, to_zapret, g_u8b, LIST_TEXT_MAX, &pv)) {
         problem(hwnd, L"Список-получатель слишком велик");
         return;
     }
+    if (pv.invalid) { problem(hwnd, L"Проверьте выбранные адреса. Перенос отменён."); return; }
     if (to_zapret && !file_write(path, g_u8b, strlen(g_u8b))) {
         problem(hwnd, L"Не удалось записать список zapret");
         return;
     }
 
     if (!edit_utf8(g_hedit, g_u8) || !hostlist_remove(g_u8, lines, n, g_u8p, LIST_TEXT_MAX) ||
-        !set_edit_utf8(g_u8p)) {
+        (to_zapret && !set_edit_utf8(g_u8p))) {
         problem(hwnd, L"Не удалось изменить список");
         return;
     }
@@ -481,13 +486,12 @@ static void move_checked(HWND hwnd)
     if (to_zapret) {
         hosts_save_start(hwnd, 0);
     } else {
-        hosts_save_zapret(hwnd);
-        hosts_save_vpn_text(hwnd, g_u8b);
+        hosts_move_to_vpn(hwnd, g_u8b, g_u8p);
     }
     hl_reload();
     layout(hwnd);
 
-    StringCchPrintfW(msg, 256, L"Перенесено: %d.", n);
+    StringCchPrintfW(msg, 256, L"Выбрано для переноса: %d.", n);
     if (kept) {
         wchar_t more[96];
         StringCchPrintfW(more, 96, L" Осталось на месте: %d — %s.", kept,
@@ -646,6 +650,7 @@ int hl_over_strip(int x, int y)
 int page_leave_ok(HWND hwnd)
 {
     int answer;
+    if (g_page == PAGE_HOSTS && g_busy) return 0;
     if (g_page != PAGE_HOSTS || !SendMessageW(g_hedit, EM_GETMODIFY, 0, 0)) return 1;
     answer = modal_box(hwnd, L"Сохранить изменения в списке?", L"Utgard",
                        MB_ICONQUESTION | MB_YESNOCANCEL);
@@ -653,6 +658,7 @@ int page_leave_ok(HWND hwnd)
     if (answer == IDYES) {
         if (zapret()) hosts_save_zapret(hwnd);
         else hosts_save_start(hwnd, 0);
+        if (SendMessageW(g_hedit, EM_GETMODIFY, 0, 0)) return 0;
     } else {
         SendMessageW(g_hedit, EM_SETMODIFY, FALSE, 0);
     }

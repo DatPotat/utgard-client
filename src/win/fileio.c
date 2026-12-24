@@ -18,7 +18,8 @@ int file_read(const wchar_t *path, void *buf, size_t cap, size_t *got)
                     FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
     ok = ReadFile(h, buf, (DWORD)(cap - 1), &n, NULL);
-    partial = ok && GetFileSizeEx(h, &size) && size.QuadPart > (LONGLONG)n;
+    ok = ok && GetFileSizeEx(h, &size);
+    partial = ok && size.QuadPart > (LONGLONG)n;
     CloseHandle(h);
     if (!ok) return 0;
 
@@ -49,4 +50,20 @@ int file_write(const wchar_t *path, const void *data, size_t len)
         return 0;
     }
     return 1;
+}
+
+int file_read_list(const wchar_t *path, char *buf, size_t cap)
+{
+    size_t n;
+    int rd;
+    if (!path || !buf || !cap) return 0;
+    buf[0] = 0;
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    rd = file_read(path, buf, cap, &n);
+    if (rd != 1) return rd;
+    return !memchr(buf, 0, n) &&
+           (!n || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, buf, (int)n, NULL, 0));
 }

@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "pacproc.h"
+#include "pacproto.h"
 #include "pacstore.h"
 
 int main(void)
@@ -33,7 +34,7 @@ int main(void)
         return 2;
     }
     if (!DuplicateHandle(GetCurrentProcess(), process.process, GetCurrentProcess(),
-                         &helper, PROCESS_TERMINATE | SYNCHRONIZE, FALSE, 0)) {
+                         &helper, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, 0)) {
         pacproc_cancel(&process);
         return 3;
     }
@@ -54,6 +55,36 @@ int main(void)
         fwprintf(stderr, L"PAC attach: %ls\n", error);
         TerminateProcess(child.hProcess, 1); CloseHandle(child.hProcess);
         CloseHandle(helper); pacproc_cancel(&process); return 5;
+    }
+    if (!pacproc_reload(&store)) {
+        TerminateProcess(helper, 9);
+        CloseHandle(helper);
+        CloseHandle(child.hProcess);
+        return 7;
+    }
+    {
+        SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+        PSID admins = NULL;
+        BOOL elevated = FALSE;
+        int resumed = 0;
+        if (!AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+                                      0, 0, 0, 0, 0, 0, &admins)) return 8;
+        CheckTokenMembership(NULL, admins, &elevated);
+        FreeSid(admins);
+        wchar_t pipe[96];
+        swprintf(pipe, 96, PACPROC_PIPE, GetProcessId(helper));
+        pacproc_vpn_off();
+        for (int i = 0; i < 10 && !resumed; i++) {
+            Sleep(100);
+            resumed = pacproc_reload(&store);
+        }
+        printf("PAC resume: elevated=%d resumed=%d\n", (int)elevated, resumed);
+        if (resumed != !!elevated || (!elevated && !WaitNamedPipeW(pipe, 500))) {
+            TerminateProcess(helper, 9);
+            CloseHandle(helper);
+            CloseHandle(child.hProcess);
+            return 9;
+        }
     }
     TerminateProcess(helper, 9);
     WaitForSingleObject(helper, 3000);

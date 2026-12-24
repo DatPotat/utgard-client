@@ -24,7 +24,12 @@ paclogic_result paclogic_route(int received_domain, const char *original,
         return result;
     }
     if (name_count <= 0) { result.vpn = evaluate(original, 0, context) > 0; return result; }
-    for (i = 0; i < name_count; i++) if (evaluate(names[i], 1, context) > 0) result.vpn = 1;
+    for (i = 0; i < name_count; i++) {
+        if (evaluate(names[i], 1, context) > 0) {
+            result.vpn = 1;
+            break;
+        }
+    }
     if (result.vpn && name_count == 1) { result.rewrite = 1; result.rewrite_host = names[0]; }
     return result;
 }

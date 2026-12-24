@@ -24,6 +24,12 @@ static void test_logic(void)
     CHECK(r.vpn && r.rewrite && !strcmp(r.rewrite_host, "vpn.example"));
     strcpy(names[1], "direct.example"); r = paclogic_route(0, "198.51.100.1", names, 2, by_name, NULL);
     CHECK(r.vpn && !r.rewrite);
+    {
+        char shared[17][DNS_NAME_SIZE] = {{0}};
+        strcpy(shared[16], "vpn.example");
+        r = paclogic_route(0, "198.51.100.1", shared, 17, by_name, NULL);
+        CHECK(r.vpn && !r.rewrite);
+    }
     r = paclogic_route(0, "198.51.100.9", names, 0, by_name, NULL); CHECK(r.vpn && !r.rewrite);
 }
 

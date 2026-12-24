@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <strsafe.h>
 #include <stdlib.h>
+#include <sddl.h>
 #include "pac.h"
 #include "pacbridge.h"
 #include "pacproto.h"
@@ -70,9 +71,9 @@ static unsigned security_state(void)
    full before any script is compiled, so a bad one leaves the stream in step;
    it is then refused and the running set stays. A malformed header ends the
    loop: Utgard's next write fails and it falls back to a reconnect. */
-static DWORD WINAPI reload_loop(void *opaque)
+static HANDLE reload_reply;
+static void read_sets(HANDLE pipe, HANDLE reply)
 {
-    HANDLE pipe = (HANDLE)opaque;
     for (;;) {
         pacproc_init head;
         char *texts[PAC_ITEMS_MAX] = { 0 };
@@ -81,14 +82,17 @@ static DWORD WINAPI reload_loop(void *opaque)
         wchar_t error[256];
         int i, count, ok = 1;
         if (!read_all(pipe, &head, sizeof head) || head.magic != PACPROC_RELOAD_MAGIC ||
-            !head.script_count || head.script_count > PAC_ITEMS_MAX) return 0;
+            !head.script_count || head.script_count > PAC_ITEMS_MAX) return;
         count = (int)head.script_count;
         for (i = 0; i < count; i++) {
             if (!read_all(pipe, &lengths[i], sizeof lengths[i]) || !lengths[i] || lengths[i] > PAC_MAX ||
                 !(texts[i] = (char *)malloc((size_t)lengths[i] + 1)) ||
                 !read_all(pipe, texts[i], lengths[i])) {
-                for (; i >= 0; i--) free(texts[i]);
-                return 0;
+                for (; i >= 0; i--) {
+                    if (texts[i]) SecureZeroMemory(texts[i], lengths[i]);
+                    free(texts[i]);
+                }
+                return;
             }
             texts[i][lengths[i]] = 0;
         }
@@ -104,7 +108,37 @@ static DWORD WINAPI reload_loop(void *opaque)
             for (i = 0; i < count; i++) pac_close(next[i]);
             pacstatus_evaluation_error(ERROR_INVALID_DATA);
         }
+        head.magic = ok ? PACPROC_RELOAD_MAGIC : 0;
+        if (!write_all(reply, &head.magic, sizeof head.magic)) return;
     }
+}
+
+/* The initial channel is inherited. After a UI exit only an elevated
+   local client may resume it. Never take a dependency on that client. */
+static DWORD WINAPI reload_loop(void *opaque)
+{
+    HANDLE pipe = (HANDLE)opaque;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, FALSE };
+    wchar_t name[96];
+    read_sets(pipe, reload_reply);
+    CloseHandle(pipe);
+    CloseHandle(reload_reply);
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;RC;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)", SDDL_REVISION_1, &sd, NULL)) return 1;
+    sa.lpSecurityDescriptor = sd;
+    StringCchPrintfW(name, 96, PACPROC_PIPE, GetCurrentProcessId());
+    pipe = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                            PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                            1, 4096, 4096, 0, &sa);
+    LocalFree(sd);
+    if (pipe == INVALID_HANDLE_VALUE) return 1;
+    while (ConnectNamedPipe(pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED) {
+        read_sets(pipe, pipe);
+        DisconnectNamedPipe(pipe);
+    }
+    CloseHandle(pipe);
+    return 0;
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, int show)
@@ -138,7 +172,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
     ready.dns_vpn_port = (unsigned short)in.pac_dns_vpn_port; ready.dns_sys_port = (unsigned short)in.pac_dns_sys_port;
     ready.proxy_port = (unsigned short)in.vpn_proxy_port; memcpy(ready.password, in.proxy_password, sizeof ready.password); ready.ok = 1;
 report:
-    write_all(ready_pipe, &ready, sizeof ready); CloseHandle(ready_pipe); SecureZeroMemory(ready.password, sizeof ready.password);
+    write_all(ready_pipe, &ready, sizeof ready); reload_reply = ready_pipe;
+    SecureZeroMemory(ready.password, sizeof ready.password);
     if (!ready.ok) goto done;
     if (!read_all(command_pipe, &command, sizeof command) || command.magic != PACPROC_MAGIC ||
         !command.process_handle || !command.job_handle || !command.status_handle) goto done;

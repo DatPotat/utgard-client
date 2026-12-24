@@ -232,6 +232,7 @@ static int decision(const unsigned char *p, int n, char proxy_host[DNS_NAME_SIZE
 {
     char host[DNS_NAME_SIZE], names[16][DNS_NAME_SIZE];
     unsigned short port;
+    char (*all)[DNS_NAME_SIZE] = names;
     int name_count = 0;
     route_context context;
     paclogic_result result;
@@ -242,10 +243,19 @@ static int decision(const unsigned char *p, int n, char proxy_host[DNS_NAME_SIZE
         name_count = 1;
     } else {
         name_count = pacdns_names(p + 1, p[0] == 4, names, 16);
+        if (name_count == 16) {
+            all = malloc(PAC_DNS_NAMES * sizeof *all);
+            if (!all) {
+                pacstatus_evaluation_error(ERROR_NOT_ENOUGH_MEMORY);
+                return 0;
+            }
+            name_count = pacdns_names(p + 1, p[0] == 4, all, PAC_DNS_NAMES);
+        }
     }
     context.port = port;
-    result = paclogic_route(p[0] == 3, host, names, name_count, route_evaluate, &context);
+    result = paclogic_route(p[0] == 3, host, all, name_count, route_evaluate, &context);
     if (result.rewrite && proxy_host) StringCchCopyA(proxy_host, DNS_NAME_SIZE, result.rewrite_host);
+    if (all != names) free(all);
     return result.vpn;
 }
 
@@ -480,6 +490,7 @@ static void relay_udp(SOCKET control, LONG gen)
     unsigned char *packet = (unsigned char *)malloc(65536);
     struct sockaddr_in client;
     int have_client = 0, i;
+    LONG routes = InterlockedCompareExchange(&decision_generation, 0, 0);
     ULONGLONG last = GetTickCount64();
     for (i = 0; i < 512; i++) { ZeroMemory(&peers[i], sizeof peers[i]); peers[i].data = peers[i].control = INVALID_SOCKET; }
     incoming = loopback(SOCK_DGRAM, &port);
@@ -497,6 +508,14 @@ static void relay_udp(SOCKET control, LONG gen)
             if (ready == PACLOOP_IDLE) continue;
         }
         if (FD_ISSET(control, &f)) break;
+        {
+            LONG current = InterlockedCompareExchange(&decision_generation, 0, 0);
+            if (routes != current) {
+                for (i = 0; i < 512; i++) udp_close(&peers[i]);
+                routes = current;
+                continue;
+            }
+        }
         if (FD_ISSET(incoming, &f)) {
             struct sockaddr_in from;
             int flen = sizeof from, n, asize, slot = -1;
@@ -708,8 +727,8 @@ void pacbridge_activate(pac_script **scripts, int count)
     current_count = count < 0 ? 0 : (count > PAC_ITEMS_MAX ? PAC_ITEMS_MAX : count);
     for (i = 0; i < current_count; i++) current_scripts[i] = scripts[i];
     InterlockedExchange(&enabled, current_count != 0);
-    ReleaseSRWLockExclusive(&script_lock);
     pacbridge_flush_decisions();
+    ReleaseSRWLockExclusive(&script_lock);
 }
 void pacbridge_disconnect(void) { InterlockedIncrement(&generation); pacbridge_flush_decisions(); }
 int pacbridge_active(void) { return InterlockedCompareExchange(&enabled, 0, 0) != 0; }

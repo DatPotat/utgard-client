@@ -10,11 +10,11 @@
 #include <string.h>
 
 static SRWLOCK cache_lock = SRWLOCK_INIT;
-static struct { unsigned char ip[16]; int family; char name[DNS_NAME_SIZE]; ULONGLONG until, serial; } cache[2048];
+static struct { unsigned char ip[16]; int family; char name[DNS_NAME_SIZE]; ULONGLONG until, serial; } cache[PAC_DNS_NAMES];
 static ULONGLONG serial;
 /* Concurrent DNS jobs. Each job marks at most one name as being evaluated,
    so a guard table of the same size can never fill up: a refusal from the
-   guard always means a re-entrant query from the PAC's own dnsResolve(). */
+   guard indicates a duplicate lookup, possibly from dnsResolve(). */
 #define DNS_JOBS_MAX 512
 static volatile LONG jobs;
 static unsigned short route_vpn_port, route_sys_port;
@@ -70,7 +70,7 @@ static void remember(const unsigned char *packet, int length)
         at += 10; if (at + bytes > (size_t)length) return;
         if ((type == 1 && bytes == 4) || (type == 28 && bytes == 16)) {
             AcquireSRWLockExclusive(&cache_lock);
-            for (k = 0; k < 2048; k++) {
+            for (k = 0; k < PAC_DNS_NAMES; k++) {
                 if ((cache[k].family == (int)bytes && !memcmp(cache[k].ip, packet + at, bytes) &&
                      !_stricmp(cache[k].name, name)) || !cache[k].family) { slot = k; break; }
                 if (cache[k].serial < cache[slot].serial) slot = k;
@@ -90,7 +90,7 @@ int pacdns_names(const unsigned char *ip, int ipv6, char names[][DNS_NAME_SIZE],
 {
     size_t i; int found = 0, bytes = ipv6 ? 16 : 4; ULONGLONG now = GetTickCount64();
     AcquireSRWLockShared(&cache_lock);
-    for (i = 0; i < 2048 && found < max_names; i++)
+    for (i = 0; i < PAC_DNS_NAMES && found < max_names; i++)
         if (cache[i].family == bytes && cache[i].until > now && !memcmp(cache[i].ip, ip, bytes))
             StringCchCopyA(names[found++], DNS_NAME_SIZE, cache[i].name);
     ReleaseSRWLockShared(&cache_lock); return found;
@@ -108,17 +108,26 @@ static VOID CALLBACK network_changed(PVOID context, PMIB_IPINTERFACE_ROW row, MI
     if (type == MibAddInstance || type == MibDeleteInstance) pacbridge_flush_decisions();
 }
 
+/* Parallel A/AAAA/HTTPS lookups usually share the first evaluation.
+   Never wait indefinitely: dnsResolve can itself be the second lookup. */
+static CONDITION_VARIABLE evaluated = CONDITION_VARIABLE_INIT;
 static int evaluation_enter(const char *name)
 {
     int ok;
     AcquireSRWLockExclusive(&evaluating_lock);
-    ok = pacguard_enter(evaluating, DNS_JOBS_MAX, name);
+    ULONGLONG until = GetTickCount64() + 100;
+    while (!(ok = pacguard_enter(evaluating, DNS_JOBS_MAX, name))) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= until || !SleepConditionVariableSRW(&evaluated, &evaluating_lock,
+                                                        (DWORD)(until - now), 0)) break;
+    }
     ReleaseSRWLockExclusive(&evaluating_lock); return ok;
 }
 static void evaluation_leave(const char *name)
 {
     AcquireSRWLockExclusive(&evaluating_lock);
     pacguard_leave(evaluating, DNS_JOBS_MAX, name);
+    WakeAllConditionVariable(&evaluated);
     ReleaseSRWLockExclusive(&evaluating_lock);
 }
 
@@ -153,7 +162,10 @@ static DWORD WINAPI answer(void *arg)
         qtype = get16(j->packet + at);
         if (qtype == 1 || qtype == 28 || qtype == 65) {
             entered = evaluation_enter(name);
-            if (entered) target_vpn = pacbridge_decide_host(name, 443) > 0;
+            if (entered) {
+                target_vpn = pacbridge_decide_host(name, 443) > 0;
+                evaluation_leave(name);
+            }
         }
     }
     ZeroMemory(&target, sizeof target); target.sin_family = AF_INET;
@@ -175,7 +187,6 @@ static DWORD WINAPI answer(void *arg)
     if (j->tcp) { if (io(j->client, prefix, 2, 1)) io(j->client, j->packet, length, 1); }
     else sendto(j->client, (char *)j->packet, length, 0, (struct sockaddr *)&j->peer, sizeof j->peer);
 done:
-    if (entered) evaluation_leave(name);
     if (upstream != INVALID_SOCKET) closesocket(upstream);
     if (j->tcp) closesocket(j->client);
     free(j); InterlockedDecrement(&jobs); return 0;

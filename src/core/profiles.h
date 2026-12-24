@@ -4,7 +4,7 @@
 #include "link.h"
 
 #define PROFILES_MAX  64
-#define PROFILE_SRC   512
+#define PROFILE_SRC   2048
 
 typedef struct {
     link_profile link;
@@ -15,8 +15,14 @@ typedef struct {
     profile_entry items[PROFILES_MAX];
     int  count;
     int  active;                        /* index into items, -1 when none */
-    char subscription[PROFILE_SRC];     /* remembered subscription URL */
+    char subscription[PROFILE_SRC];     /* last URL, retained for format compatibility */
 } profile_store;
+
+int profile_same(const link_profile *a, const link_profile *b);
+/* Replace one source, preserving all other groups and the selected server.
+   Returns zero on overflow, -1 if a running profile would change. */
+int profiles_merge(const profile_store *old, const char *url, const link_profile *items,
+                   int count, int running, profile_store *next);
 
 /* Serialisation. Kept free of Windows headers so the format can be round-trip
    tested and fuzzed on the host: unpack reads a file that may be truncated,

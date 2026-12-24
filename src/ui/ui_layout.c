@@ -208,7 +208,7 @@ static void layout_utgard(HWND hwnd, const RECT *rc)
                g.colw - scaled(48), scaled(48), TRUE);
     SetWindowTextW(g_toggle, g_vpn_on ? L"Выключить" : L"Включить VPN");
     EnableWindow(g_toggle, g_vpn_on ||
-                 (!g_installing && g_prof.count > 0 && g_prof.active >= 0));
+                 (!g_installing && !g_sub_busy && g_prof.count > 0 && g_prof.active >= 0));
 
     y = g.ry + scaled(26);
     if (g_prof.active >= 0 && g_prof.active < g_prof.count) {
@@ -267,12 +267,13 @@ static void layout_servers(HWND hwnd, const RECT *rc)
     MoveWindow(g_plist, PAD + scaled(1), scaled(141), c.right - PAD * 2 - scaled(2),
                c.bottom - scaled(24) - scaled(142) - scaled(5), TRUE);
     ShowWindow(g_plist, sp);
-    EnableWindow(g_prof_del, !g_sub_busy && profile_selected() >= 0);
+    EnableWindow(g_prof_del, !g_sub_busy && !g_installing && profile_selected() >= 0 &&
+                 (!g_vpn_on || profile_selected() != g_prof.active));
     EnableWindow(g_prof_add, !g_sub_busy);
     EnableWindow(g_prof_sub, !g_sub_busy);
     EnableWindow(g_ping_now, !g_ping_busy && g_prof.count > 0);
     {
-        BOOL idle = !g_busy && !g_sub_busy;
+        BOOL idle = !g_busy && !g_sub_busy && !g_installing;
         if ((EnableWindow(g_plist, idle) != 0) == (idle != 0))
             InvalidateRect(g_plist, NULL, TRUE);
     }
@@ -427,8 +428,8 @@ static void layout_zapret(HWND hwnd, const RECT *rc)
         const wchar_t *sel = selected_strategy();
         int same = sel && g_status.mode == ZAPRET_SERVICE &&
                    _wcsicmp(sel, g_status.strategy) == 0;
-        EnableWindow(g_zap_stop,    running);
-        EnableWindow(g_zap_restart, running);
+        EnableWindow(g_zap_stop,    g_status.mode == ZAPRET_SERVICE);
+        EnableWindow(g_zap_restart, g_status.mode == ZAPRET_SERVICE);
         EnableWindow(g_zap_start,   sel != NULL && !same);
     }
 }
@@ -581,6 +582,7 @@ static void layout_busy(HWND hwnd, const RECT *rc)
     (void)hwnd; (void)c;
     /* While a job runs, every button that could start another is greyed.
        Done last so it overrides the ordinary rules above. */
+    EnableWindow(g_hedit, !g_busy);
     if (g_busy) {
         HWND busy_off[] = {
             g_toggle, g_zap_start, g_zap_stop, g_zap_restart, g_zap_fix,

@@ -165,25 +165,31 @@ static int load_dir(pac_store *s, int *files)
     *files = 0;
     for (k = 1; k <= PAC_ITEMS_MAX; k++) {
         if (!item_path(k, path)) return 0;
-        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) continue;
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+            DWORD error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
+            return 0;
+        }
         (*files)++;
         if (load_file(path, &s->items[s->count])) s->count++;
     }
     return 1;
 }
 
-int pacstore_load(pac_store *s)
+static int save_set(const pac_store *s);
+
+static int load_set(pac_store *s)
 {
     wchar_t old[1024]; int files;
     ZeroMemory(s, sizeof *s);
-    if (save_blocked) return 1;
     if (!load_dir(s, &files)) return 0;
     if (files || !legacy_path(old) || GetFileAttributesW(old) == INVALID_FILE_ATTRIBUTES) return 1;
     /* Moving pac.json: read it the old way, write the files, read them back
        and compare, and only then delete it. Anything short of that keeps
        pac.json where it is. An unreadable pac.json is set aside as before. */
-    if (!legacy_load(s) || !s->count) return 1;
-    if (pacstore_save(s)) {
+    if (!legacy_load(s)) return 0;
+    if (!s->count) return 1;
+    if (save_set(s)) {
         pac_store check; int n, same;
         ZeroMemory(&check, sizeof check);
         same = load_dir(&check, &n) && check.count == s->count;
@@ -192,12 +198,12 @@ int pacstore_load(pac_store *s)
                    !wcscmp(check.items[n].source, s->items[n].source) &&
                    !strcmp(check.items[n].text, s->items[n].text);
         pacstore_free(&check);
-        if (same) DeleteFileW(old);
+        if (!same || !DeleteFileW(old)) set_aside(NULL);
     }
     return 1;
 }
 
-int pacstore_save(const pac_store *s)
+static int write_set(const pac_store *s)
 {
     wchar_t path[1024]; int i, ok = 1;
     if (save_blocked || !s || s->count < 0 || s->count > PAC_ITEMS_MAX || !item_path(0, path)) return 0;
@@ -222,6 +228,110 @@ int pacstore_save(const pac_store *s)
     }
     /* Files past the last PAC belong to ones since removed. */
     for (i = s->count + 1; ok && i <= PAC_ITEMS_MAX; i++)
-        if (item_path(i, path)) DeleteFileW(path);
+        if (!item_path(i, path) || (!DeleteFileW(path) && GetLastError() != ERROR_FILE_NOT_FOUND))
+            ok = 0;
+    return ok;
+}
+
+/* Only encrypted files are backed up. A journal survives an interruption
+   between two replacements. Restore is idempotent until the commit point. */
+static SRWLOCK store_lock = SRWLOCK_INIT;
+
+static int paths(int i, wchar_t *path, wchar_t *backup)
+{
+    return item_path(i, path) &&
+           SUCCEEDED(StringCchPrintfW(backup, 1024, L"%s.previous", path));
+}
+
+static int journal_path(wchar_t *journal)
+{
+    return item_path(0, journal) && SUCCEEDED(StringCchCatW(journal, 1024, L"\\pending"));
+}
+
+static void forget_backups(void)
+{
+    wchar_t file[1024], old[1024];
+    int i;
+    for (i = 1; i <= PAC_ITEMS_MAX; i++)
+        if (paths(i, file, old)) DeleteFileW(old);
+}
+
+static int recover(void)
+{
+    wchar_t journal[1024], file[1024], old[1024];
+    char present[PAC_ITEMS_MAX + 5];
+    size_t n;
+    int i, ok = 1;
+    if (!journal_path(journal)) return 0;
+    if (GetFileAttributesW(journal) == INVALID_FILE_ATTRIBUTES) {
+        DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    if (file_read(journal, present, sizeof present, &n) != 1 || n != PAC_ITEMS_MAX + 4 ||
+        memcmp(present + PAC_ITEMS_MAX, "PAC1", 4)) return 0;
+    /* Validate the whole recovery plan before touching any live file. */
+    for (i = 1; i <= PAC_ITEMS_MAX; i++) {
+        if (present[i - 1] == '0') continue;
+        if (present[i - 1] != '1' || !paths(i, file, old) ||
+            GetFileAttributesW(old) == INVALID_FILE_ATTRIBUTES) return 0;
+    }
+    for (i = 1; i <= PAC_ITEMS_MAX; i++) {
+        if (!paths(i, file, old)) return 0;
+        if (present[i - 1] == '1') {
+            if (!CopyFileW(old, file, FALSE)) ok = 0;
+        } else if (!DeleteFileW(file) && GetLastError() != ERROR_FILE_NOT_FOUND) ok = 0;
+    }
+    if (!ok || !DeleteFileW(journal)) return 0;
+    forget_backups();
+    return 1;
+}
+
+static int save_set(const pac_store *s)
+{
+    wchar_t journal[1024], file[1024], old[1024];
+    char present[PAC_ITEMS_MAX + 4];
+    int i;
+    if (save_blocked || !s || s->count < 0 || s->count > PAC_ITEMS_MAX ||
+        !item_path(0, file) || !journal_path(journal)) return 0;
+    if (!CreateDirectoryW(file, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
+    for (i = 1; i <= PAC_ITEMS_MAX; i++) {
+        if (!paths(i, file, old)) return 0;
+        if (GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES) {
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) return 0;
+            present[i - 1] = '0';
+        } else {
+            if (!CopyFileW(file, old, FALSE)) return 0;
+            present[i - 1] = '1';
+        }
+    }
+    memcpy(present + PAC_ITEMS_MAX, "PAC1", 4);
+    if (!file_write(journal, present, sizeof present)) return 0;
+    if (!write_set(s) || !DeleteFileW(journal)) {
+        /* A locked original may prevent immediate recovery. The journal
+           remains authoritative and the next read retries before loading. */
+        recover();
+        return 0;
+    }
+    forget_backups();
+    return 1;
+}
+
+int pacstore_save(const pac_store *s)
+{
+    int ok;
+    AcquireSRWLockExclusive(&store_lock);
+    ok = recover() && save_set(s);
+    ReleaseSRWLockExclusive(&store_lock);
+    return ok;
+}
+
+int pacstore_load(pac_store *s)
+{
+    int ok;
+    ZeroMemory(s, sizeof *s);
+    AcquireSRWLockExclusive(&store_lock);
+    ok = recover() && load_set(s);
+    ReleaseSRWLockExclusive(&store_lock);
+    if (!ok) pacstore_free(s);
     return ok;
 }

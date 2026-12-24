@@ -12,7 +12,7 @@ HWND g_ping_now;
 /* -2 not measured yet, -1 unreachable, otherwise milliseconds. Not stored:
    a latency from last week would be a lie. */
 int g_ping[PROFILES_MAX];
-int g_ping_gen;      /* results from an older list are discarded */
+volatile LONG g_ping_gen;      /* results from an older list are discarded */
 int g_ping_busy;
 profile_store g_prof;
 
@@ -35,57 +35,43 @@ int profile_selected(void)
     return (int)i;
 }
 
-/* Same server reached the same way is the same profile. Several profiles of
-   one protocol are fine now, so only a full match counts as a duplicate. */
-static int same_profile(const link_profile *a, const link_profile *b)
-{
-    /* For WireGuard and AmneziaWG every setting of the tunnel counts: the
-       same keys with other obfuscation parameters, address or MTU are a
-       different profile, not a copy to drop. */
-    return a->proto == b->proto && a->port == b->port &&
-           strcmp(a->server, b->server) == 0 &&
-           strcmp(a->uuid, b->uuid) == 0 &&
-           strcmp(a->password, b->password) == 0 &&
-           strcmp(a->wg_private_key, b->wg_private_key) == 0 &&
-           strcmp(a->wg_peer_key, b->wg_peer_key) == 0 &&
-           strcmp(a->wg_psk, b->wg_psk) == 0 &&
-           strcmp(a->wg_address, b->wg_address) == 0 &&
-           strcmp(a->wg_reserved, b->wg_reserved) == 0 &&
-           a->mtu == b->mtu && a->keepalive == b->keepalive &&
-           strcmp(a->awg, b->awg) == 0;
-}
-
 int profile_duplicate(const link_profile *l)
 {
     int i;
     for (i = 0; i < g_prof.count; i++)
-        if (same_profile(&g_prof.items[i].link, l)) return i;
+        if (profile_same(&g_prof.items[i].link, l)) return i;
     return -1;
 }
 
 typedef struct {
     HWND hwnd;
-    int  gen;
+    LONG gen;
+    volatile LONG next, refs;
     int  count;
     struct { char server[256]; int port; int icmp; } target[PROFILES_MAX];
 } ping_job;
 
-/* One worker walks the list so the rows fill in as answers arrive, instead of
-   the window sitting still until the slowest server times out. */
+static void ping_release(ping_job *job)
+{
+    if (!InterlockedDecrement(&job->refs)) {
+        PostMessageW(job->hwnd, WM_APP_PING_DONE, (WPARAM)(unsigned)job->gen, 0);
+        free(job);
+    }
+}
 static DWORD WINAPI ping_thread(LPVOID param)
 {
     ping_job *job = (ping_job *)param;
     int       i;
 
-    for (i = 0; i < job->count; i++) {
+    while (InterlockedCompareExchange(&g_ping_gen, 0, 0) == job->gen &&
+           (i = InterlockedIncrement(&job->next) - 1) < job->count) {
         int ms = net_probe(job->target[i].server, job->target[i].port,
                            job->target[i].icmp, 1500);
         PostMessageW(job->hwnd, WM_APP_PING_ONE,
                      ((WPARAM)(unsigned)job->gen << 8) | (WPARAM)(i & 0xFF), (LPARAM)ms);
     }
 
-    PostMessageW(job->hwnd, WM_APP_PING_DONE, (WPARAM)(unsigned)job->gen, 0);
-    free(job);
+    ping_release(job);
     return 0;
 }
 
@@ -95,12 +81,13 @@ void ping_start(HWND hwnd)
     HANDLE    th;
     int       i;
 
-    g_ping_gen++;
+    InterlockedIncrement(&g_ping_gen);
+    g_ping_busy = 0;
     for (i = 0; i < PROFILES_MAX; i++) g_ping[i] = -2;
     if (g_prof.count == 0) { g_ping_busy = 0; return; }
 
     job = (ping_job *)calloc(1, sizeof *job);
-    if (!job) return;
+    if (!job) { problem(hwnd, L"Не хватило памяти для проверки серверов"); return; }
     job->hwnd  = hwnd;
     job->gen   = g_ping_gen;   /* whole: WPARAM is 64-bit on x64 and arm64 */
     job->count = g_prof.count;
@@ -111,10 +98,16 @@ void ping_start(HWND hwnd)
                                g_prof.items[i].link.proto == LINK_WG);   /* UDP */
     }
 
-    th = CreateThread(NULL, 0, ping_thread, job, 0, NULL);
-    if (!th) { free(job); return; }
-    CloseHandle(th);
-    g_ping_busy = 1;
+    job->refs = 1;
+    for (i = 0; i < 4 && i < job->count; i++) {
+        InterlockedIncrement(&job->refs);
+        th = CreateThread(NULL, 0, ping_thread, job, 0, NULL);
+        if (!th) { ping_release(job); break; }
+        CloseHandle(th);
+        g_ping_busy = 1;
+    }
+    ping_release(job);
+    if (!g_ping_busy) problem(hwnd, L"Не удалось запустить проверку серверов");
     layout(hwnd);                   /* greys the refresh button while it runs */
 }
 
@@ -130,14 +123,19 @@ static void profile_add_parsed(HWND hwnd, const link_profile *parsed)
         return;
     }
 
-    memset(&g_prof.items[g_prof.count], 0, sizeof g_prof.items[0]);
-    g_prof.items[g_prof.count].link = *parsed;
-    if (g_prof.active < 0) g_prof.active = g_prof.count;
+    memmove(g_prof.items + 1, g_prof.items, (size_t)g_prof.count * sizeof g_prof.items[0]);
+    ZeroMemory(g_prof.items, sizeof g_prof.items[0]);
+    g_prof.items[0].link = *parsed;
+    g_prof.active++;
     g_prof.count++;
-
-    if (!profiles_save(&g_prof))
-        problem(hwnd, L"Сервер добавлен, но сохранить его не удалось");
-
+    if (!profiles_save(&g_prof)) {
+        g_prof.active--;
+        g_prof.count--;
+        memmove(g_prof.items, g_prof.items + 1, (size_t)g_prof.count * sizeof g_prof.items[0]);
+        SecureZeroMemory(&g_prof.items[g_prof.count], sizeof g_prof.items[0]);
+        problem(hwnd, L"Не удалось сохранить сервер");
+        return;
+    }
     profiles_reload();
     ping_start(hwnd);
     exc_check_start(hwnd);
@@ -159,20 +157,24 @@ static void profile_add_link(HWND hwnd)
     if (!ask_string(hwnd, L"Добавить сервер",
                     L"Ссылка vless, vmess, hysteria2, ss, trojan, wireguard или vpn:// (Amnezia)",
                     NULL, wide, sizeof wide / sizeof wide[0]))
-        return;
+        goto done;
 
     if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, (int)sizeof utf8,
                             NULL, NULL) == 0) {
         problem(hwnd, L"Ссылка слишком длинная");
-        return;
+        goto done;
     }
 
     if (!link_parse(utf8, &parsed, err, sizeof err)) {
         to_wide(err, msg, 320);
         problem(hwnd, msg);
-        return;
+        goto done;
     }
     profile_add_parsed(hwnd, &parsed);
+done:
+    SecureZeroMemory(wide, sizeof wide);
+    SecureZeroMemory(utf8, sizeof utf8);
+    SecureZeroMemory(&parsed, sizeof parsed);
 }
 
 
@@ -186,17 +188,17 @@ static void profile_add_wgconf(HWND hwnd)
     link_profile  parsed;
     const wchar_t *base, *dot;
 
-    if (!pick_file(hwnd, L"Файл WireGuard", L"Конфигурация WireGuard (*.conf)", L"*.conf", path, MAX_PATH)) return;
+    if (!pick_file(hwnd, L"Файл WireGuard", L"Конфигурация WireGuard (*.conf)", L"*.conf", path, MAX_PATH)) goto done;
     if (file_read(path, text, sizeof text - 1, &got) != 1) {
         problem(hwnd, L"Не удалось прочитать файл (или он больше 64 КБ)");
-        return;
+        goto done;
     }
     text[got] = '\0';
 
     if (!link_parse_file(text, got, &parsed, err, sizeof err)) {
         to_wide(err, msg, 320);
         problem(hwnd, msg);
-        return;
+        goto done;
     }
 
     base = wcsrchr(path, L'\\');
@@ -209,6 +211,9 @@ static void profile_add_wgconf(HWND hwnd)
         parsed.name[0] = '\0';
 
     profile_add_parsed(hwnd, &parsed);
+done:
+    SecureZeroMemory(text, sizeof text);
+    SecureZeroMemory(&parsed, sizeof parsed);
 }
 
 void act_profile_add(HWND hwnd)
@@ -217,7 +222,7 @@ void act_profile_add(HWND hwnd)
     RECT  r;
     int   cmd;
 
-    if (g_busy) return;
+    if (g_busy || g_sub_busy || g_installing) return;
     {
         static const wchar_t *const items[2] = {
             L"Вставить ссылку…", L"Файл WireGuard / AmneziaWG (.conf)…" };
@@ -234,17 +239,25 @@ void act_profile_delete(HWND hwnd)
 {
     int i = profile_selected();
 
-    if (i < 0 || g_busy) return;
-
-    memmove(&g_prof.items[i], &g_prof.items[i + 1],
-            (size_t)(g_prof.count - i - 1) * sizeof g_prof.items[0]);
-    g_prof.count--;
-
-    if (g_prof.active == i)      g_prof.active = g_prof.count ? 0 : -1;
-    else if (g_prof.active > i)  g_prof.active--;
-
-    if (!profiles_save(&g_prof))
-        problem(hwnd, L"Сервер удалён, но сохранить изменение не удалось");
+    profile_store *next;
+    if (i < 0 || g_busy || g_sub_busy || g_installing) return;
+    if (g_vpn_on && i == g_prof.active) {
+        problem(hwnd, L"Перед удалением работающего сервера выключите VPN или переключитесь.");
+        return;
+    }
+    next = (profile_store *)malloc(sizeof *next);
+    if (!next) { problem(hwnd, L"Не хватило памяти"); return; }
+    *next = g_prof;
+    memmove(&next->items[i], &next->items[i + 1],
+            (size_t)(next->count - i - 1) * sizeof next->items[0]);
+    SecureZeroMemory(&next->items[--next->count], sizeof next->items[0]);
+    if (next->active == i) next->active = next->count ? 0 : -1;
+    else if (next->active > i) next->active--;
+    SecureZeroMemory(next->subscription, sizeof next->subscription);
+    if (profiles_save(next)) g_prof = *next;
+    else problem(hwnd, L"Не удалось сохранить удаление сервера");
+    SecureZeroMemory(next, sizeof *next);
+    free(next);
 
     profiles_reload();
     ping_start(hwnd);
@@ -274,7 +287,7 @@ void act_profile_activate(HWND hwnd)
     int i = profile_selected();
 
     /* The subscription is being fetched: its result may renumber the list. */
-    if (i < 0 || g_busy || g_sub_busy || (g_vpn_on && i == g_prof.active)) {
+    if (i < 0 || g_busy || g_sub_busy || g_installing || (g_vpn_on && i == g_prof.active)) {
         SendMessageW(g_plist, LB_SETCURSEL, (WPARAM)g_prof.active, 0);
         return;
     }

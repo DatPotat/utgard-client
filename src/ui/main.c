@@ -113,7 +113,7 @@ static void tray_menu(HWND hwnd)
 
     menu_add(menu, ID_TRAY_OPEN, L"Открыть Utgard", 0);
     menu_add(menu, ID_TRAY_VPN, g_vpn_on ? L"Выключить VPN" : L"Включить VPN",
-             !(g_prof.count && !g_busy));
+             g_busy || (!g_vpn_on && (!g_prof.count || g_sub_busy || g_installing)));
     menu_separator(menu);
     menu_add(menu, ID_TRAY_EXIT, L"Выход", 0);
 
@@ -648,32 +648,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_COMMAND: return on_command(hwnd, msg, wp, lp);
 
-    case WM_APP_SUB_DONE: {
-        sub_job *job = (sub_job *)lp;
-
-        g_sub_busy = 0;
-        /* Only a load that gave profiles restarts the interval: an error page
-           served with HTTP 200 is a failure too, retried like a network one. */
-        if (job->ok && subscription_apply(hwnd, job->url, job->body, job->len, job->silent)) {
-            settings_load(&g_set);
-            g_set.sub_last = _time64(NULL);
-            settings_save(&g_set);
-            g_sub_retry = 0;
-        } else if (job->ok) {
-            if (job->silent) g_sub_retry = _time64(NULL) + 15 * 60;
-        } else if (job->silent) {
-            g_sub_retry = _time64(NULL) + 15 * 60;
-        } else {
-            problem(hwnd, job->err);
-        }
-
-        /* The body is the subscription as served: server addresses, keys. */
-        if (job->body) SecureZeroMemory(job->body, job->len);
-        free(job->body);
-        free(job);
-        layout(hwnd);
+    case WM_APP_SUB_DONE:
+        sub_done(hwnd, (sub_job *)lp);
         return 0;
-    }
 
     case WM_APP_JOB_DONE: {
         long_job *j = (long_job *)lp;
@@ -1010,6 +987,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
 
     fonts_destroy();
     brushes_destroy();
+    vpn_forget();
+    SecureZeroMemory(&g_prof, sizeof g_prof);
     CoUninitialize();
     gfx_shutdown();
     return (int)msg.wParam;

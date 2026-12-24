@@ -1,5 +1,6 @@
 #include "pacproc.h"
 #include "pacproto.h"
+#include "pacstatus.h"
 #include <bcrypt.h>
 #include <sddl.h>
 #include <strsafe.h>
@@ -13,9 +14,16 @@
 #endif
 
 /* Write end of the serving helper's command pipe, kept after attach for
-   pacproc_reload(). Guarded by its own lock: a reload may block up to 15 s. */
+   pacproc_reload(). Guarded by its own lock: a reload can block. */
 static SRWLOCK reload_lock = SRWLOCK_INIT;
-static HANDLE reload_pipe;
+static HANDLE reload_pipe, reload_reply;
+
+static void close_reload(void)
+{
+    if (reload_pipe) CloseHandle(reload_pipe);
+    if (reload_reply) CloseHandle(reload_reply);
+    reload_pipe = reload_reply = NULL;
+}
 static volatile LONG reload_drop;   /* VPN went off during a reload: close after it */
 
 static int read_all(HANDLE h, void *data, DWORD length)
@@ -231,6 +239,7 @@ static HANDLE create_status_file(void)
 void pacproc_cancel(pac_process *p)
 {
     if (!p) return;
+    if (p->reply) { CloseHandle(p->reply); p->reply = NULL; }
     if (p->command) { CloseHandle(p->command); p->command = NULL; }
     if (p->job) { CloseHandle(p->job); p->job = NULL; }
     if (p->process) {
@@ -334,7 +343,8 @@ int pacproc_prepare(pac_process *p, genconf_input *in, const pac_store *store, w
     in->pac_port = ready.pac_port; in->pac_dns_port = ready.dns_port;
     in->pac_dns_vpn_port = ready.dns_vpn_port; in->pac_dns_sys_port = ready.dns_sys_port;
     in->vpn_proxy_port = ready.proxy_port; in->proxy_password = p->password; in->client_exe = p->helper_path; p->prepared = 1;
-    CloseHandle(ready_rd); CloseHandle(token); DeleteProcThreadAttributeList(attrs); free(attrs); return 1;
+    p->reply = ready_rd;
+    CloseHandle(token); DeleteProcThreadAttributeList(attrs); free(attrs); return 1;
 fail:
     fail_error = GetLastError();   /* before the cleanup below overwrites it */
     if (send_thread) {
@@ -377,7 +387,8 @@ int pacproc_attach(pac_process *p, HANDLE singbox, wchar_t *err, size_t cap)
     command.job_handle = (UINT_PTR)remote_job; command.status_handle = (UINT_PTR)remote_status;
     if (!write_all(p->command, &command, sizeof command)) return say(err, cap, L"PAC-процесс завершился во время подключения");
     AcquireSRWLockExclusive(&reload_lock);
-    if (reload_pipe) CloseHandle(reload_pipe);
+    close_reload();
+    reload_reply = p->reply; p->reply = NULL;
     InterlockedExchange(&reload_drop, 0);
     reload_pipe = p->command; p->command = NULL;
     ReleaseSRWLockExclusive(&reload_lock);
@@ -387,13 +398,48 @@ int pacproc_attach(pac_process *p, HANDLE singbox, wchar_t *err, size_t cap)
 
 void pacproc_vpn_off(void)
 {
-    /* Called on the UI thread: never wait behind a reload that may take 15 s. */
+    /* Called on the UI thread: never wait behind a reload. */
     if (TryAcquireSRWLockExclusive(&reload_lock)) {
-        if (reload_pipe) { CloseHandle(reload_pipe); reload_pipe = NULL; }
+        close_reload();
         ReleaseSRWLockExclusive(&reload_lock);
     } else {
         InterlockedExchange(&reload_drop, 1);
     }
+}
+
+/* The status record is a hint, never proof of identity. Check the pipe
+   endpoint, the process path and the pinned image before sending scripts. */
+static int resume_reload(void)
+{
+    pac_status_record status;
+    wchar_t name[96], path[2048], dir[2048], actual[2048];
+    char utf8[2048], hash[65];
+    DWORD pid, size = 2048;
+    HANDLE image, process, pipe;
+    int ok = 0;
+    if (!pacstatus_read(&status) || !status.helper_pid || !helper_paths(path, dir, utf8)) return 0;
+    StringCchPrintfW(name, 96, PACPROC_PIPE, (DWORD)status.helper_pid);
+    image = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (image == INVALID_HANDLE_VALUE) return 0;
+    process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, status.helper_pid);
+    if (process && QueryFullProcessImageNameW(process, 0, actual, &size) && !_wcsicmp(path, actual) &&
+        file_sha256(image, hash) && !_stricmp(hash, UTGARD_PAC_HELPER_SHA)) {
+        pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                           SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, NULL);
+        if (pipe != INVALID_HANDLE_VALUE) {
+            if (GetNamedPipeServerProcessId(pipe, &pid) && pid == status.helper_pid &&
+                WaitForSingleObject(process, 0) == WAIT_TIMEOUT &&
+                DuplicateHandle(GetCurrentProcess(), pipe, GetCurrentProcess(), &reload_reply,
+                                0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                reload_pipe = pipe;
+                InterlockedExchange(&reload_drop, 0);
+                ok = 1;
+            } else CloseHandle(pipe);
+        }
+    }
+    if (process) CloseHandle(process);
+    CloseHandle(image);
+    return ok;
 }
 
 int pacproc_reload(const pac_store *store)
@@ -405,6 +451,7 @@ int pacproc_reload(const pac_store *store)
     for (i = 0; i < store->count; i++) if (store->items[i].enabled) count++;
     if (!count || count > PAC_ITEMS_MAX) return 0;
     AcquireSRWLockExclusive(&reload_lock);
+    if (!reload_pipe) resume_reload();
     if (reload_pipe && (sender = send_new(reload_pipe, PACPROC_RELOAD_MAGIC, store)) != NULL) {
         thread = CreateThread(NULL, 0, send_scripts, sender, 0, NULL);
         if (thread) {
@@ -415,7 +462,22 @@ int pacproc_reload(const pac_store *store)
         /* A broken or stuck pipe is not used again: the caller reconnects.
            A pipe handed to a stuck sender is closed by it, not here. */
         if (given) reload_pipe = NULL;
-        else if (!ok || InterlockedExchange(&reload_drop, 0)) { CloseHandle(reload_pipe); reload_pipe = NULL; }
+        /* Only one outstanding request. Discard both ends on timeout so
+           a late acknowledgement cannot satisfy the following request. */
+        if (ok && !given) {
+            DWORD ack = 0, bytes;
+            ULONGLONG until = GetTickCount64() + 15000;
+            ok = 0;
+            while (GetTickCount64() < until && !reload_drop &&
+                   PeekNamedPipe(reload_reply, NULL, 0, NULL, &bytes, NULL)) {
+                if (bytes >= sizeof ack) {
+                    ok = read_all(reload_reply, &ack, sizeof ack) && ack == PACPROC_RELOAD_MAGIC;
+                    break;
+                }
+                Sleep(20);
+            }
+        } else ok = 0;
+        if (!ok || InterlockedExchange(&reload_drop, 0)) close_reload();
     }
     ReleaseSRWLockExclusive(&reload_lock);
     return ok;

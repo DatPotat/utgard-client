@@ -46,6 +46,7 @@ run test_genconf   test_genconf.c ../src/core/genconf.c ../src/core/defconfig.c 
 run test_genconf_inputs test_genconf_inputs.c ../src/core/genconf.c ../src/core/defconfig.c $LINK
 run test_pac       test_pac.c $PAC
 run test_lists     test_lists.c ../src/core/lists.c ../vendor/parson/parson.c
+run test_zapsettings test_zapsettings.c ../src/core/zapsettings.c
 run test_update    test_update.c ../src/core/update.c
 run test_svgpath   test_svgpath.c ../src/core/svgpath.c -lm
 run test_hostlist  test_hostlist.c ../src/core/hostlist.c ../src/core/lists.c ../vendor/parson/parson.c

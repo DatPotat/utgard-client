@@ -57,6 +57,10 @@ jobs:
             "$cc" "${flags[@]}" -o "$out/test_genconf_paths_win.exe" tests/win/test_genconf_paths_win.c \
               src/win/confread.c src/core/genconf.c src/core/defconfig.c src/core/link.c \
               vendor/parson/parson.c vendor/puff/puff.c
+            target=x64
+            if [ "$arch" = aarch64 ]; then target=arm64; fi
+            CC="$cc" ARCH="$target" sh tests/windows.sh build
+            cp -R "tests/out/windows-$target/." "$out/"
           done
 
       - name: Package
@@ -85,13 +89,13 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: win-tests-x64
-          path: win-tests/x86_64/*.exe
+          path: win-tests/x86_64/
           if-no-files-found: error
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: win-tests-arm64
-          path: win-tests/aarch64/*.exe
+          path: win-tests/aarch64/
           if-no-files-found: error
 
   test-windows:
@@ -102,8 +106,12 @@ jobs:
         include:
           - runner: windows-2025
             tests: win-tests-x64
+            arch: amd64
+            sha: 5197f16d492d93202dc623622149a6ed040f8eca263128f91d603f2b901baa89
           - runner: windows-11-arm
             tests: win-tests-arm64
+            arch: arm64
+            sha: 58852d744056b76d1da08ad57e0f93e86fff11df49ab26a026ea4af3da840980
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
@@ -120,6 +128,17 @@ jobs:
             cp "win-tests/$t.exe" "run-$t/"
             (cd "run-$t" && "./$t.exe")
           done
+          archive="sing-box-1.14.1-windows-${{ matrix.arch }}"
+          curl -fsSL -o core.zip "https://github.com/SagerNet/sing-box/releases/download/v1.14.1/$archive.zip"
+          echo "${{ matrix.sha }}  core.zip" | sha256sum -c -
+          unzip -q core.zip
+          core=$(cygpath -m "$PWD/$archive/sing-box.exe")
+          cd win-tests
+          ./pac_win.exe
+          ./pacproc_win.exe
+          ./pac_bridge_win.exe "$core"
+          ./pac_dns_route_win.exe "$core"
+          ./pac_t0_dns_win.exe "$core"
 
   attest:
     needs: [build, test-windows]

@@ -14,6 +14,8 @@
    silently cuts the file down to the buffer. */
 #define FILE_READ_PARTIAL 2
 int file_read(const wchar_t *path, void *buf, size_t cap, size_t *got);
+/* Only missing lists start empty. Reject invalid UTF-8 and embedded NUL. */
+int file_read_list(const wchar_t *path, char *buf, size_t cap);
 int file_write(const wchar_t *path, const void *data, size_t len);
 
 #endif

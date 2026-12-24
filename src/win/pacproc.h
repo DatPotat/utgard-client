@@ -7,7 +7,7 @@
 
 typedef struct {
     HANDLE process;
-    HANDLE command;
+    HANDLE command, reply;
     HANDLE job;
     unsigned short proxy_port;
     char password[65];

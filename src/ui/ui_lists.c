@@ -147,10 +147,14 @@ void hosts_open(HWND hwnd, int mode)
     text = (wchar_t *)calloc(LIST_TEXT_MAX, sizeof(wchar_t));
     if (!text) { problem(hwnd, L"Не хватило памяти"); return; }
 
-    g_hosts_mode = mode;
     have_path = (mode == HOSTS_ZAPRET) ? zapret_user_list(path, MAX_PATH * 2)
                                        : root_file(L"list\\hosts", path, MAX_PATH * 2);
-    read = have_path ? file_read(path, bytes, LIST_TEXT_MAX, NULL) : 0;
+    read = have_path ? file_read_list(path, bytes, LIST_TEXT_MAX) : 0;
+    if (!read || (read == 1 && !lists_fits(bytes))) {
+        free(text);
+        problem(hwnd, L"Не удалось прочитать список целиком. Проверьте UTF-8, длину строк и лимит 8192 записей.");
+        return;
+    }
     if (read == FILE_READ_PARTIAL) {
         /* Saving from the editor would write back only what fit. */
         free(text);
@@ -166,9 +170,14 @@ void hosts_open(HWND hwnd, int mode)
             crlf[n++] = bytes[i];
         }
         crlf[n] = '\0';
-        MultiByteToWideChar(CP_UTF8, 0, crlf, -1, text, LIST_TEXT_MAX);
+        if (bytes[i] || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, crlf, -1, text, LIST_TEXT_MAX)) {
+            free(text);
+            problem(hwnd, L"Список не помещается в редактор целиком");
+            return;
+        }
     }
 
+    g_hosts_mode = mode;
     SetWindowTextW(g_hedit, text);
     SendMessageW(g_hedit, EM_SETMODIFY, FALSE, 0);
     free(text);
@@ -179,51 +188,58 @@ void hosts_open(HWND hwnd, int mode)
     SetFocus(g_hedit);
 }
 
-/* Writing the file is instant; compiling it runs sing-box, so the whole
-   save happens on a worker. The text is copied out of the edit first. */
+/* Compile first. The text is authoritative and every start rebuilds the
+   binary, even after an interrupted save or an external edit. */
+int hosts_compile(long_job *j, const char *text, int save)
+{
+    wchar_t path[MAX_PATH * 2], json_path[MAX_PATH * 2], staged[MAX_PATH * 2], srs[MAX_PATH * 2];
+    static char json[LIST_TEXT_MAX * 2];
+    lists_stats st;
+    if (!root_file(L"list", path, MAX_PATH * 2)) goto fail;
+    CreateDirectoryW(path, NULL);
+    if (!root_file(L"list\\hosts", path, MAX_PATH * 2) ||
+        !root_file(L"list\\general.json", json_path, MAX_PATH * 2) ||
+        !root_file(L"list\\general.next.srs", staged, MAX_PATH * 2) ||
+        !root_file(L"list\\general.srs", srs, MAX_PATH * 2)) goto fail;
+    if (!lists_build_text(text, json, sizeof json, &st) || st.invalid) {
+        StringCchCopyW(j->msg, SB_MSG_MAX, L"Проверьте адреса и размер списка (до 8192 записей)");
+        return 0;
+    }
+    if (!file_write(json_path, json, strlen(json))) goto fail;
+    if (!singbox_compile_list(j->msg, SB_MSG_MAX)) {
+        DeleteFileW(staged);
+        return 0;
+    }
+    DeleteFileW(json_path);
+    if ((save && !file_write(path, text, strlen(text))) ||
+        !MoveFileExW(staged, srs, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(staged);
+        goto fail;
+    }
+    return 1;
+fail:
+    StringCchCopyW(j->msg, SB_MSG_MAX, L"Не удалось обновить список сайтов и правила VPN");
+    return 0;
+}
+
 static void work_hosts_save(long_job *j)
 {
-    wchar_t     path[MAX_PATH * 2], jpath[MAX_PATH * 2], dir[MAX_PATH * 2];
-    char       *json = (char *)malloc(LIST_TEXT_MAX);
-    lists_stats st;
-
-    if (!json) { StringCchCopyW(j->msg, SB_MSG_MAX, L"Не хватило памяти"); return; }
-
-    if (root_file(L"list", dir, MAX_PATH * 2)) CreateDirectoryW(dir, NULL);
-    if (!root_file(L"list\\hosts", path, MAX_PATH * 2) || !file_write(path, j->text, strlen(j->text))) {
-        StringCchCopyW(j->msg, SB_MSG_MAX, L"Не удалось сохранить список");
-        goto out;
+    j->ok = hosts_compile(j, j->text, 1);
+    /* On a move, remove from the source only after the destination exists. */
+    if (j->ok && j->extra && !file_write(j->dir, j->extra, strlen(j->extra))) {
+        j->ok = 0;
+        StringCchCopyW(j->msg, SB_MSG_MAX, L"Список VPN сохранён. Не удалось удалить записи из zapret.");
     }
-    if (!lists_build_text(j->text, json, LIST_TEXT_MAX, &st)) {
-        StringCchCopyW(j->msg, SB_MSG_MAX, L"Список слишком велик");
-        goto out;
-    }
-    if (!root_file(L"list\\general.json", jpath, MAX_PATH * 2) ||
-        !file_write(jpath, json, strlen(json))) {
-        StringCchCopyW(j->msg, SB_MSG_MAX, L"Не удалось записать general.json");
-        goto out;
-    }
-    if (!singbox_compile_list(j->msg, SB_MSG_MAX)) {
-        /* general.json stays: it is the artefact that broke. */
-        if (!j->msg[0]) StringCchCopyW(j->msg, SB_MSG_MAX, L"Не удалось собрать список");
-        goto out;
-    }
-    DeleteFileW(jpath);
-    j->ok = 1;
-
-out:
-    free(json);
 }
 
 static void done_hosts_save(HWND hwnd, long_job *j)
 {
     if (!j->ok) { problem(hwnd, j->msg); return; }
-    SendMessageW(g_hedit, EM_SETMODIFY, FALSE, 0);
+    if (j->extra) hosts_open(hwnd, HOSTS_ZAPRET);
+    else SendMessageW(g_hedit, EM_SETMODIFY, FALSE, 0);
     lists_refresh_counts();
-    layout(hwnd);
-    /* Leave only once it really saved, and only if the user is still here:
-       they may have switched tabs while it compiled. */
     if (j->flag && g_page == PAGE_HOSTS) g_page = PAGE_UTGARD;
+    layout(hwnd);
 }
 
 /* zapret's list is written as it stands: no compiling, zapret reads the text
@@ -252,6 +268,10 @@ void hosts_save_zapret(HWND hwnd)
     }
     free(text);
 
+    if (!lists_fits(bytes)) {
+        problem(hwnd, L"Слишком много записей или слишком длинная строка");
+        return;
+    }
     if (lists_read_text(bytes, probe, 1) == 0) {
         len = strlen(bytes);
         if (len && bytes[len - 1] != '\n')
@@ -269,7 +289,7 @@ void hosts_save_zapret(HWND hwnd)
 
 /* Save and compile a VPN list text that is not the one in the editor:
    the target of a move from the zapret list. */
-void hosts_save_vpn_text(HWND hwnd, const char *utf8)
+void hosts_move_to_vpn(HWND hwnd, const char *utf8, const char *remaining)
 {
     long_job *j;
     size_t    n = strlen(utf8);
@@ -278,8 +298,17 @@ void hosts_save_vpn_text(HWND hwnd, const char *utf8)
     if (j) j->text = (char *)malloc(n + 1);
     if (!j || !j->text) { job_free(j); problem(hwnd, L"Не хватило памяти"); return; }
     memcpy(j->text, utf8, n + 1);
-    j->flag = 0;
-    job_start(hwnd, L"Сборка списка сайтов…", j);
+    if (!zapret_user_list(j->dir, ZAPRET_PATH_MAX)) {
+        job_free(j);
+        problem(hwnd, L"Не удалось определить путь к списку zapret");
+        return;
+    }
+    if (!*remaining) remaining = "domain.example.abc\r\n";
+    j->extra_size = strlen(remaining) + 1;
+    j->extra = malloc(j->extra_size);
+    if (!j->extra) { job_free(j); problem(hwnd, L"Не хватило памяти"); return; }
+    memcpy(j->extra, remaining, j->extra_size);
+    job_start(hwnd, L"Перенос в VPN…", j);
 }
 
 void hosts_save_start(HWND hwnd, int leave_after)
@@ -711,7 +740,7 @@ void ed_save(HWND hwnd)
         app_entry old;
         StringCchCopyW(old.name, APPS_NAME_MAX, g_ed_orig);
         old.enabled = g_ed_enabled;
-        apps_delete(&old);
+        if (!apps_delete(&old)) problem(hwnd, L"Новый набор сохранён, но старый файл не удалён");
     }
 
     g_page = PAGE_APPS;

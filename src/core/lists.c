@@ -89,13 +89,19 @@ int lists_normalize(const char *raw, char *out, size_t cap)
     trim(buf);
     if (!buf[0]) return 0;
 
+    for (i = 0; buf[i]; i++)
+        if (buf[i] >= 'A' && buf[i] <= 'Z') buf[i] = (char)(buf[i] - 'A' + 'a');
     if (is_ip_cidr(buf)) {
-        if (strchr(buf, '/')) return snprintf(out, cap, "%s", buf) > 0;
-        return snprintf(out, cap, "%s/32", buf) > 0;
+        int n = snprintf(out, cap, "%s%s", buf, strchr(buf, '/') ? "" : "/32");
+        return n > 0 && (size_t)n < cap ? 1 : -1;
     }
 
-    if      (starts(buf, "https://")) memmove(buf, buf + 8, strlen(buf + 8) + 1);
-    else if (starts(buf, "http://"))  memmove(buf, buf + 7, strlen(buf + 7) + 1);
+    if (starts(buf, "https://")) memmove(buf, buf + 8, strlen(buf + 8) + 1);
+    else if (starts(buf, "http://")) memmove(buf, buf + 7, strlen(buf + 7) + 1);
+    else {
+        size_t digits = strspn(buf, "0123456789.");
+        if (digits && buf[digits] == '/') return -1;
+    }
     if (starts(buf, "||")) memmove(buf, buf + 2, strlen(buf + 2) + 1);
     if (starts(buf, "+.")) memmove(buf, buf + 2, strlen(buf + 2) + 1);
     if (starts(buf, "*.")) memmove(buf, buf + 2, strlen(buf + 2) + 1);
@@ -106,15 +112,38 @@ int lists_normalize(const char *raw, char *out, size_t cap)
         if (n && buf[n - 1] == '^') buf[n - 1] = '\0';
     }
 
-    slash = strchr(buf, '/');
+    slash = strpbrk(buf, "/?");
     if (slash) *slash = '\0';
     space = strpbrk(buf, " \t");
     if (space) *space = '\0';
-
-    for (i = 0; buf[i]; i++)
-        if (buf[i] >= 'A' && buf[i] <= 'Z') buf[i] = (char)(buf[i] - 'A' + 'a');
-
-    if (!buf[0] || strlen(buf) >= cap) return 0;
+    {
+        char *port = strchr(buf, ':');
+        size_t n;
+        if (port) {
+            unsigned value = 0;
+            *port++ = '\0';
+            for (; *port; port++) {
+                if (*port < '0' || *port > '9') return -1;
+                value = value * 10 + (unsigned)(*port - '0');
+                if (value > 65535) return -1;
+            }
+            if (!value) return -1;
+        }
+        n = strlen(buf);
+        if (n && buf[n - 1] == '.') buf[--n] = '\0';
+        if (!n || n >= cap || n > 253 || buf[0] == '.' || buf[n - 1] == '.' ||
+            strstr(buf, "..")) return -1;
+        if (strspn(buf, "0123456789.") == n) {
+            if (!is_ip_cidr(buf) || n + 4 > cap) return -1;
+            snprintf(out, cap, "%s/32", buf);
+            return 1;
+        }
+        for (i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)buf[i];
+            if (c < 128 && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') &&
+                c != '-' && c != '.' && c != '_') return -1;
+        }
+    }
 
     /* A single label is either a typo or a bare TLD. As domain_suffix it would
        match the entire zone - one stray "com" line sends every .com site into
@@ -122,6 +151,25 @@ int lists_normalize(const char *raw, char *out, size_t cap)
     if (!strchr(buf, '.')) return -1;
 
     copy_bounded(out, cap, buf);
+    return 1;
+}
+
+/* Validate before opening, compiling or rewriting a bounded list. */
+int lists_fits(const char *text)
+{
+    size_t count = 0;
+    while (*text) {
+        size_t n = strcspn(text, "\n");
+        const char *end = text + n;
+        while (text < end && (*text == ' ' || *text == '\t')) text++;
+        if (n >= LIST_ENTRY_MAX * 2) return 0;
+        if (text < end && *text != '#' && *text != '\r') {
+            size_t length = (size_t)(end - text);
+            if (end[-1] == '\r') length--;
+            if (length >= LIST_ENTRY_MAX || ++count > LIST_MAX) return 0;
+        }
+        text = *end ? end + 1 : end;
+    }
     return 1;
 }
 
@@ -193,6 +241,7 @@ int lists_build_text(const char *in, char *out, size_t outcap, lists_stats *st)
     if (!in || !out || outcap == 0) return 0;
     out[0] = '\0';
 
+    if (!lists_fits(in)) return 0;
     count = lists_read_text(in, raw, LIST_MAX);
 
     for (i = 0; i < count; i++) {
@@ -283,6 +332,7 @@ int lists_tidy_text(const char *in, char *out, size_t outcap, int *removed)
        comment, and the comment would then be silently dropped. */
     if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
         (unsigned char)p[2] == 0xBF) p += 3;
+    if (!lists_fits(p)) return 0;
     start = p;
 
     /* First pass: collect the entries that survive normalising and are not
@@ -416,6 +466,7 @@ int lists_tidy_zapret(const char *in, char *out, size_t outcap, int *removed)
     out[0] = '\0';
     if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
         (unsigned char)p[2] == 0xBF) p += 3;
+    if (!lists_fits(p)) return 0;
     start = p;
 
     /* Pass one: every entry, lowercased, with its kind. */

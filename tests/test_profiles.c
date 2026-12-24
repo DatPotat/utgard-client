@@ -25,5 +25,22 @@ int main(void)
         CHECK(profiles_unpack(blob, n, &back) == 1 && back.count == 1 &&
               !strcmp(back.items[0].link.server, "old.example") && !back.items[0].link.awg[0]);
     }
+    {
+        static link_profile a[2];
+        a[0].proto = LINK_VLESS;
+        a[1] = a[0];
+        strcpy(a[1].sni, "other.test");
+        CHECK(!profile_same(a, a + 1));
+        memset(&s, 0, sizeof s);
+        s.count = 1;
+        CHECK(profiles_merge(&s, "one", a, 2, 0, &back) == 1 && back.count == 3);
+        back.active = 2;
+        CHECK(profiles_merge(&back, "two", a, 1, 1, &s) == 1 && s.count == 4 && s.active == 2);
+        CHECK(profiles_merge(&s, "one", a, 1, 1, &back) == -1);
+        CHECK(profiles_merge(&s, "one", a + 1, 1, 1, &back) == 1 && back.active == 1 &&
+              back.count == 3 && !strcmp(back.items[2].source, "two"));
+        back.count = PROFILES_MAX;
+        CHECK(!profiles_merge(&back, "three", a, 1, 0, &s));
+    }
     return DONE("profiles");
 }

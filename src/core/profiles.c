@@ -268,3 +268,58 @@ broken:
     s->active = -1;
     return 0;
 }
+
+/* Names are labels. Compare strings by value, never padding or unused tails. */
+int profile_same(const link_profile *a, const link_profile *b)
+{
+#define SAME(field) (strcmp(a->field, b->field) == 0)
+    return a->proto == b->proto && a->port == b->port && a->alter_id == b->alter_id &&
+           a->tls == b->tls && a->insecure == b->insecure && a->reality == b->reality &&
+           a->early_data == b->early_data && a->mtu == b->mtu && a->keepalive == b->keepalive &&
+           SAME(server) && SAME(uuid) && SAME(flow) && SAME(password) && SAME(method) &&
+           SAME(sni) && SAME(fingerprint) && SAME(public_key) && SAME(short_id) &&
+           SAME(obfs) && SAME(obfs_password) && SAME(transport) && SAME(path) &&
+           SAME(host) && SAME(service_name) && SAME(alpn) && SAME(wg_private_key) &&
+           SAME(wg_peer_key) && SAME(wg_psk) && SAME(wg_address) && SAME(wg_reserved) && SAME(awg);
+#undef SAME
+}
+
+int profiles_merge(const profile_store *old, const char *url, const link_profile *items,
+                   int count, int running, profile_store *next)
+{
+    int i, j, start = -1;
+    size_t len = strlen(url);
+    if (!len || len >= PROFILE_SRC || count <= 0 || count > PROFILES_MAX) return 0;
+    memset(next, 0, sizeof *next);
+    next->active = -1;
+    for (i = 0; i <= old->count; i++) {
+        if (i < old->count && strcmp(old->items[i].source, url)) {
+            if (next->count == PROFILES_MAX) return 0;
+            if (old->active == i) next->active = next->count;
+            next->items[next->count++] = old->items[i];
+        } else if (start < 0) {
+            start = next->count;
+            for (j = 0; j < count; j++) {
+                int k;
+                for (k = start; k < next->count; k++)
+                    if (profile_same(&next->items[k].link, &items[j])) break;
+                if (k < next->count) continue;
+                if (k == PROFILES_MAX) return 0;
+                next->items[k].link = items[j];
+                memcpy(next->items[k].source, url, len + 1);
+                next->count++;
+            }
+        }
+    }
+    if (next->active < 0 && old->active >= 0 && old->active < old->count) {
+        for (i = start; i < next->count && !strcmp(next->items[i].source, url); i++)
+            if (profile_same(&next->items[i].link, &old->items[old->active].link)) {
+                next->active = i;
+                break;
+            }
+    }
+    if (next->active < 0 && running) return -1;
+    if (next->active < 0) next->active = start;
+    memcpy(next->subscription, url, len + 1);
+    return 1;
+}

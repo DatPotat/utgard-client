@@ -1,5 +1,6 @@
 #ifndef UTGARD_PACDNS_H
 #define UTGARD_PACDNS_H
+#define PAC_DNS_NAMES 2048
 #include <windows.h>
 #include <stddef.h>
 #include "dnsname.h"

@@ -30,6 +30,7 @@
 #include "tray.h"
 #include "lists.h"
 #include "pacstatus.h"
+#include "pacstore.h"
 #include <stdlib.h>
 #include <time.h>
 #include <uxtheme.h>
@@ -474,7 +475,7 @@ extern HWND g_ping_now;
 void servers_create(HWND hwnd);
 
 extern int g_ping[PROFILES_MAX];
-extern int g_ping_gen;
+extern volatile LONG g_ping_gen;
 extern int g_ping_busy;
 extern profile_store g_prof;
 
@@ -490,9 +491,9 @@ void act_profile_pick(HWND hwnd);
 /* ---- ui_sub.c ---- */
 
 extern int g_sub_busy;
-extern long long g_sub_retry;
+void sub_done(HWND hwnd, sub_job *job);
+extern int g_sub_failed, g_pac_refresh_failed;
 
-int  subscription_apply(HWND hwnd, const wchar_t *url, const char *body, size_t len, int silent);
 void act_subscription(HWND hwnd);
 void sub_auto_check(HWND hwnd);
 
@@ -517,6 +518,8 @@ extern HWND g_row_server;
 extern HWND g_toggle;
 extern HWND g_btn_hosts, g_btn_apps, g_btn_pac;
 extern int g_switch_note;         /* last switch failed, old profile runs */
+void vpn_forget(void);
+int vpn_reload_scripts(pac_store *store);
 extern int g_switch_pending;     /* profile a switch waits to run, -1 none */
 
 void connect_create(HWND hwnd);
@@ -562,7 +565,8 @@ void lists_refresh_counts(void);
 void hosts_open(HWND hwnd, int mode);
 void hosts_save_zapret(HWND hwnd);
 void hosts_save_start(HWND hwnd, int leave_after);
-void hosts_save_vpn_text(HWND hwnd, const char *utf8);
+int hosts_compile(long_job *j, const char *text, int save);
+void hosts_move_to_vpn(HWND hwnd, const char *utf8, const char *remaining);
 int  zapret_user_list(wchar_t *out, size_t cap);
 void hosts_tidy(HWND hwnd);
 void hosts_back(HWND hwnd);

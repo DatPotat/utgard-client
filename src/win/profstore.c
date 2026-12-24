@@ -42,9 +42,9 @@ int profiles_save(const profile_store *s)
     int       ok;
 
     if (g_save_blocked) return 0;
-    n = profiles_pack(s, plain, sizeof plain);
-    if (n == 0) return 0;
     if (!state_path(path, 1024)) return 0;
+    n = profiles_pack(s, plain, sizeof plain);
+    if (!n) { SecureZeroMemory(plain, sizeof plain); return 0; }
 
     in.pbData      = plain;
     in.cbData      = (DWORD)n;

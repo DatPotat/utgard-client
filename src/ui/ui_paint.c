@@ -44,7 +44,7 @@ static void paint_connect(HDC dc, const RECT *c)
         InflateRect(&b, -scaled(1), -scaled(1));
         rounded_r(dc, &b, CLR_SURFACE, CLR_WARN, scaled(15));
         InflateRect(&b, scaled(1), scaled(1));
-        title = L"Нет соединения";
+        title = g_awg_lost ? L"Нет соединения" : L"Сервер не изменён";
         StringCchCopyW(body, 400, g_awg_lost
             ? L"Туннель AmneziaWG пропал. Выключите и снова включите VPN."
             : L"Переключение не удалось — работает прежний сервер.");
@@ -91,6 +91,8 @@ static void paint_servers(HDC dc, const RECT *c)
     text_at(dc, PAD, scaled(28), w, scaled(32), L"Серверы", CLR_TEXT, title_font(), DT_LEFT);
     if (g_sub_busy) {
         StringCchCopyW(hint, 160, L"Загрузка подписки…");
+    } else if (g_sub_failed) {
+        StringCchCopyW(hint, 160, L"Не все подписки обновлены. Проверьте доступность, лимит и работающий сервер.");
     } else if (g_ping_busy) {
         StringCchCopyW(hint, 160, L"Проверка задержек…");
     } else if (g_prof.count) {
@@ -142,7 +144,9 @@ static void paint_pac(HDC dc, const RECT *c)
                     g_pac_status.udp_owner_foreign);
     wchar_t status[160], detail[320];
     /* First line: the state, short enough to fit beside the title. */
-    if (g_vpn_on && g_pac_status_valid)
+    if (g_pac_refresh_failed)
+        StringCchCopyW(status, 160, L"Ошибка обновления PAC · повтор через 15 мин");
+    else if (g_vpn_on && g_pac_status_valid)
         StringCchPrintfW(status, 160, L"Используется PAC: %u", g_pac_status.active_count);
     else if (g_vpn_on)
         StringCchPrintfW(status, 160, L"Включено PAC: %d · не используются", g_pac_count);
@@ -342,6 +346,8 @@ static void paint_zapret(HDC dc, const RECT *c)
             running ? CLR_ON_ACCENT : CLR_TEXT, title_font(), DT_LEFT | DT_END_ELLIPSIS);
     if (g_busy && g_busy_text)
         StringCchCopyW(line, 400, g_busy_text);
+    else if (g_status.mode == ZAPRET_STANDALONE)
+        StringCchCopyW(line, 400, L"Запущен отдельно. Закройте его окно для управления службой.");
     else if (!running)
         StringCchCopyW(line, 400, L"Выберите стратегию и запустите её.");
     else if (g_status.strategy[0])
@@ -515,7 +521,11 @@ void draw_profile(const DRAWITEMSTRUCT *d)
     br = CreateSolidBrush(selected ? CLR_TINT : hot ? CLR_HOVER : CLR_SURFACE);
     FillRect(d->hDC, &r, br);
     DeleteObject(br);
-    if (d->itemID) fill(d->hDC, r.left + scaled(16), r.top, w - scaled(32), scaled(1), g_brush_line);
+    if (d->itemID) {
+        int boundary = strcmp(e->source, g_prof.items[d->itemID - 1].source) != 0;
+        int inset = boundary ? 0 : scaled(16);
+        fill(d->hDC, r.left + inset, r.top, w - inset * 2, scaled(boundary ? 2 : 1), g_brush_line);
+    }
     if (active) {
         /* The server in use: an accent mark and a bold name - not colour alone. */
         br = CreateSolidBrush(CLR_ACCENT);
@@ -525,8 +535,17 @@ void draw_profile(const DRAWITEMSTRUCT *d)
     server_columns(w, &xp, &xh, &xg);
 
     to_wide(e->link.name[0] ? e->link.name : e->link.server, text, 288);
-    text_at(d->hDC, r.left + scaled(16), r.top, xp - scaled(32), r.bottom - r.top, text,
+    text_at(d->hDC, r.left + scaled(16), r.top, xp - scaled(32), scaled(25), text,
             locked ? CLR_MUTED : CLR_TEXT, active ? g_font_bold : g_font, DT_LEFT | DT_END_ELLIPSIS);
+    if (e->source[0]) {
+        unsigned i, group = 0;
+        for (i = 0; i <= d->itemID; i++)
+            if (g_prof.items[i].source[0] &&
+                (!i || strcmp(g_prof.items[i].source, g_prof.items[i - 1].source))) group++;
+        StringCchPrintfW(text, 288, L"Подписка №%u", group);
+    } else StringCchCopyW(text, 288, L"Вручную");
+    text_at(d->hDC, r.left + scaled(16), r.top + scaled(23), xp - scaled(32), scaled(19),
+            text, e->source[0] ? CLR_ACCENT : CLR_MUTED, g_font_meta, DT_LEFT | DT_END_ELLIPSIS);
     text_at(d->hDC, r.left + xp, r.top, xh - xp - scaled(16), r.bottom - r.top,
             proto_label(&e->link), CLR_MUTED, g_font_meta, DT_LEFT | DT_END_ELLIPSIS);
     to_wide(e->link.server, text, 288);

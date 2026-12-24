@@ -73,6 +73,7 @@ const wchar_t *selected_strategy(void)
 static void zap_done(HWND hwnd, long_job *j)
 {
     if (!j->ok) problem(hwnd, j->msg[0] ? j->msg : L"Операция с zapret не удалась");
+    else g_zap_dirty = 0;
     after_action(hwnd);
 }
 
@@ -88,7 +89,6 @@ static void work_zap_start(long_job *j)
 void act_stop(HWND hwnd)
 {
     if (g_busy) return;
-    g_zap_dirty = 0;
     job_start(hwnd, L"Выключение zapret…", job_new(work_zap_stop, zap_done));
 }
 
@@ -103,10 +103,13 @@ void act_start(HWND hwnd, const wchar_t *name)
     }
 
     /* Same guard as the greyed-out button, for the double-click path. */
-    if (g_status.mode == ZAPRET_SERVICE && _wcsicmp(name, g_status.strategy) == 0)
+    if (g_status.mode == ZAPRET_STANDALONE) {
+        problem(hwnd, L"Сначала закройте отдельно запущенный zapret.");
+        return;
+    }
+    if (!g_zap_dirty && g_status.mode == ZAPRET_SERVICE && _wcsicmp(name, g_status.strategy) == 0)
         return;
 
-    g_zap_dirty = 0;
     {
         long_job *j = job_new(work_zap_start, zap_done);
         if (j) {
@@ -126,7 +129,14 @@ void act_restart(HWND hwnd)
         return;
     }
 
-    g_zap_dirty = 0;
+    if (g_zap_dirty && !g_status.strategy[0]) {
+        problem(hwnd, L"Выберите стратегию для применения игрового фильтра.");
+        return;
+    }
+    if (g_zap_dirty) {
+        act_start(hwnd, g_status.strategy);
+        return;
+    }
     job_start(hwnd, L"Перезапуск zapret…", job_new(work_zap_restart, zap_done));
 }
 

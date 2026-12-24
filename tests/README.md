@@ -32,9 +32,16 @@ here; it is checked under Wine and on a live system.
 
 `win/` holds Windows-only test programs for the PAC path (the helper process,
 the relay, DNS routing through sing-box, the SOCKS address type sing-box
-sends). They are not built by `run.sh`: build them with the Windows toolchain
-from the repository root and run them by hand with a sing-box 1.14.1
-Windows binary.
+sends). After building the matching release, use
+`ARCH=x64 CC=gcc SINGBOX="$core" sh tests/windows.sh` on Windows.
+Set core to the absolute path of sing-box 1.14.1. Pass `build` to compile
+without running. For ARM64 set ARCH=arm64 and use the matching compiler.
+The build workflow runs these tests on Windows for both architectures.
+
+`win/test_zapret_win.c` takes a Flowseal folder and parses every strategy
+without modifying it or starting a service. Host tests cover settings in
+`test_zapsettings.c`. Run `win/test_pacstore_win.c` only in an empty
+directory. It exercises migration, damaged journals and locked files.
 
 `win/test_profiles_win.c` (`src/win/profstore.c`: profiles.dat with real
 DPAPI - missing, round trip, empty, garbage and foreign content set aside,

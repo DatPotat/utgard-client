@@ -37,7 +37,10 @@ int vpn_refresh(void)
     int lost = now && active_is_awg() && !awgsvc_running();
 
     if (now == g_vpn_on && lost == g_awg_lost) return 0;
-    if (g_vpn_on && !now) pacproc_vpn_off();
+    if (g_vpn_on && !now) {
+        pacproc_vpn_off();
+        if (!g_busy) vpn_forget();
+    }
     g_vpn_on   = now;
     g_awg_lost = lost;
     return 1;
@@ -48,9 +51,12 @@ int vpn_refresh(void)
    profiles carry credentials, so the job wipes this block before freeing it. */
 typedef struct {
     char          base[1024];
-    char          overlay[32][MAX_PATH * 2];
-    const char   *overlay_ptr[32];
+    char          overlay[APPS_MAX][MAX_PATH * 6];
+    const char   *overlay_ptr[APPS_MAX];
     int           overlay_count;
+    genconf_file  files[APPS_MAX];
+    pac_store     scripts;
+    char          hosts[LIST_TEXT_MAX];
     profile_store store;
     genconf_input in;
     /* The profile to run, and - for a switch - the one running now, to come
@@ -72,30 +78,48 @@ typedef struct {
     } plan[2];
 } vpn_inputs;
 
-/* The config always declares the site list's rule set, and config.json's DNS
-   rules refer to it. With only applications listed it may never have been
-   built: build it now from list\\hosts - empty lists compile to a rule
-   that matches nothing - so sing-box finds the file. */
+/* Only the serial job worker touches the retained inputs. Rebuild helper
+   endpoints on rollback, but keep the applied settings, scripts and rules. */
+static vpn_inputs *applied;
+
+static void release_inputs(vpn_inputs *v)
+{
+    confread_free(&v->in.base, v->files, v->overlay_count);
+    pacstore_free(&v->scripts);
+}
+
+void vpn_forget(void)
+{
+    if (!applied) return;
+    release_inputs(applied);
+    SecureZeroMemory(applied, sizeof *applied);
+    free(applied);
+    applied = NULL;
+}
+
+int vpn_reload_scripts(pac_store *store)
+{
+    if (!pacproc_reload(store)) return 0;
+    if (applied) {
+        pacstore_free(&applied->scripts);
+        applied->scripts = *store;
+        SecureZeroMemory(store, sizeof *store);
+    }
+    return 1;
+}
+
 static int ensure_rule_set(long_job *j)
 {
-    static char text[LIST_TEXT_MAX], json[LIST_TEXT_MAX];
-    wchar_t     srs[MAX_PATH * 2], hosts[MAX_PATH * 2], jpath[MAX_PATH * 2];
-    lists_stats st;
-
-    if (!root_file(L"list\\general.srs", srs, MAX_PATH * 2)) return 0;
-    if (GetFileAttributesW(srs) != INVALID_FILE_ATTRIBUTES) return 1;
+    vpn_inputs *v = j->extra;
+    char *text = v->hosts;
+    wchar_t path[MAX_PATH * 2];
     job_stage(j, L"Сборка списка сайтов…");
-    text[0] = '\0';
-    if (root_file(L"list\\hosts", hosts, MAX_PATH * 2)) file_read(hosts, text, LIST_TEXT_MAX, NULL);
-    if (!lists_build_text(text, json, LIST_TEXT_MAX, &st) ||
-        !root_file(L"list\\general.json", jpath, MAX_PATH * 2) ||
-        !file_write(jpath, json, strlen(json)) ||
-        !singbox_compile_list(j->msg, SB_MSG_MAX)) {
-        if (!j->msg[0]) StringCchCopyW(j->msg, SB_MSG_MAX, L"Не удалось собрать список сайтов");
+    if (!root_file(L"list\\hosts", path, MAX_PATH * 2) ||
+        file_read_list(path, text, sizeof v->hosts) != 1) {
+        StringCchCopyW(j->msg, SB_MSG_MAX, L"Не удалось прочитать список сайтов целиком");
         return 0;
     }
-    DeleteFileW(jpath);
-    return 1;
+    return hosts_compile(j, text, 0);
 }
 
 /* Build and check everything a profile needs, touching nothing that runs:
@@ -105,20 +129,22 @@ static int ensure_rule_set(long_job *j)
 static int plan_prepare(vpn_inputs *v, int which, wchar_t *msg, size_t cap)
 {
     const link_profile *p;
-    char                err[256] = { 0 };
-    int                 idx = which == VPN_NEW ? v->target : v->prev;
+    char err[256] = { 0 };
+    vpn_inputs *source = which == VPN_OLD && applied ? applied : v;
+    genconf_input input = source->in;
+    int i, idx = (which == VPN_NEW || source != v) ? source->target : source->prev;
 
-    if (idx < 0 || idx >= v->store.count) {
+    if (idx < 0 || idx >= source->store.count) {
         StringCchCopyW(msg, cap, L"Сервер не найден");
         return 0;
     }
     job_stage(v->job, L"Проверка конфигурации…");
-    v->store.active = idx;
-    p = &v->store.items[idx].link;
+    source->store.active = idx;
+    p = &source->store.items[idx].link;
     v->plan[which].awg  = link_is_awg(p);
-    v->in.awg_interface = NULL;
-    v->in.awg_server_ip = NULL;
-    v->in.awg_exe       = NULL;
+    input.awg_interface = NULL;
+    input.awg_server_ip = NULL;
+    input.awg_exe       = NULL;
     if (v->plan[which].awg) {
         char ips[1][16];
         if (net_resolve4(p->server, ips, 1) < 1) {
@@ -131,52 +157,31 @@ static int plan_prepare(vpn_inputs *v, int which, wchar_t *msg, size_t cap)
             to_wide(err, msg, (int)cap);
             return 0;
         }
-        v->in.awg_interface = v->awg_iface;
-        v->in.awg_server_ip = v->plan[which].awg_ip;
-        v->in.awg_exe       = v->awg_exe;
+        input.awg_interface = source->awg_iface;
+        input.awg_server_ip = v->plan[which].awg_ip;
+        input.awg_exe       = source->awg_exe;
     }
-    genconf_text_free(v->plan[which].config);
-    v->plan[which].config = NULL;
-    {
-        pac_store settings;
-        int i;
-        if (!pacstore_load(&settings)) {
-            StringCchCopyW(msg, cap, L"Не удалось прочитать настройки PAC. Исправьте их перед включением VPN.");
+    if (which == VPN_NEW) {
+        if (!pacstore_load(&v->scripts)) {
+            StringCchCopyW(msg, cap, L"Не удалось прочитать правила PAC");
             return 0;
         }
-        for (i = 0; i < settings.count; i++)
-            if (settings.items[i].enabled) v->plan[which].pac_count++;
-        v->in.pac_port = v->in.pac_dns_port = v->in.pac_dns_vpn_port =
-            v->in.pac_dns_sys_port = v->in.vpn_proxy_port = 0;
-        v->in.proxy_password = NULL;
-        v->in.client_exe = NULL;
-        if (v->plan[which].pac_count &&
-            !pacproc_prepare(&v->plan[which].pac, &v->in, &settings, msg, cap)) {
-            pacstore_free(&settings);
-            return 0;
-        }
-        pacstore_free(&settings);
-    }
-    {
-        /* Read now, not when the job was set up: as before, the build sees
-           the files as they are at this moment. */
-        genconf_file overlays[32];
-        int          built;
-        if (!confread_inputs(v->base, v->overlay_ptr, v->overlay_count, &v->in.base, overlays,
+        if (!confread_inputs(v->base, v->overlay_ptr, v->overlay_count, &v->in.base, v->files,
                              err, sizeof err)) {
             to_wide(err, msg, (int)cap);
             return 0;
         }
-        v->in.overlays      = overlays;
-        v->in.overlay_count = v->overlay_count;
-        built = genconf_build(&v->in, &v->plan[which].config, err, sizeof err);
-        confread_free(&v->in.base, overlays, v->overlay_count);
-        v->in.overlays      = NULL;
-        v->in.overlay_count = 0;
-        if (!built) {
-            to_wide(err, msg, (int)cap);
-            return 0;
-        }
+        input.base = v->in.base;
+    }
+    input.overlays = source->files;
+    input.overlay_count = source->overlay_count;
+    for (i = 0; i < source->scripts.count; i++)
+        if (source->scripts.items[i].enabled) v->plan[which].pac_count++;
+    if (v->plan[which].pac_count &&
+        !pacproc_prepare(&v->plan[which].pac, &input, &source->scripts, msg, cap)) return 0;
+    if (!genconf_build(&input, &v->plan[which].config, err, sizeof err)) {
+        to_wide(err, msg, (int)cap);
+        return 0;
     }
     return singbox_check(v->plan[which].config, msg, cap);
 }
@@ -186,8 +191,13 @@ static int plan_prepare(vpn_inputs *v, int which, wchar_t *msg, size_t cap)
 static int plan_up(vpn_inputs *v, int which, wchar_t *msg, size_t cap)
 {
     HANDLE process = NULL;
-    if (v->plan[which].pac_count && singbox_running()) {
-        StringCchCopyW(msg, cap, L"sing-box уже запущен; PAC нельзя безопасно подключить к существующему процессу");
+    if (which == VPN_OLD && applied && strcmp(applied->hosts, v->hosts) &&
+        !hosts_compile(v->job, applied->hosts, 0)) {
+        StringCchCopyW(msg, cap, L"Не удалось восстановить правила прежнего сервера");
+        return 0;
+    }
+    if (singbox_running()) {
+        StringCchCopyW(msg, cap, L"Другой экземпляр sing-box уже работает");
         pacproc_cancel(&v->plan[which].pac);
         return 0;
     }
@@ -229,9 +239,13 @@ static int vpn_down(long_job *j, wchar_t *msg, size_t cap)
 
     job_stage(j, L"Выключение VPN…");
     ok = singbox_stop(msg, cap);
+    if (!ok) return 0;
     pacproc_vpn_off();
     if (awgsvc_running()) job_stage(j, L"Выключение туннеля AmneziaWG…");
-    if (!awgsvc_stop(awg_msg, 200) && msg && !msg[0]) StringCchCopyW(msg, cap, awg_msg);
+    if (!awgsvc_stop(awg_msg, 200)) {
+        if (msg) StringCchCopyW(msg, cap, awg_msg);
+        return 0;
+    }
     return ok;
 }
 
@@ -245,6 +259,22 @@ static void plans_wipe(vpn_inputs *v)
         v->plan[i].pac_count = 0;
         awgconf_wipe(v->plan[i].awg_conf, sizeof v->plan[i].awg_conf);
     }
+}
+
+static void finish_plan(long_job *j, vpn_inputs *v)
+{
+    plans_wipe(v);
+    if (!j->ok) {
+        release_inputs(v);
+        if (!singbox_running()) vpn_forget();
+        return;
+    }
+    vpn_forget();
+    applied = v;
+    v->job = NULL;
+    j->n1 = v->switching;
+    j->n2 = v->target;
+    j->extra = NULL; /* transferred to applied */
 }
 
 static int op_prepare(void *ctx, int which, wchar_t *msg, size_t cap)
@@ -261,12 +291,13 @@ static void work_vpn_on(long_job *j)
     v->job = j;
     if (ensure_rule_set(j) && plan_prepare(v, VPN_NEW, j->msg, SB_MSG_MAX))
         j->ok = plan_up(v, VPN_NEW, j->msg, SB_MSG_MAX);
-    plans_wipe(v);
+    finish_plan(j, v);
 }
 
 static void work_vpn_off(long_job *j)
 {
     j->ok = vpn_down(j, j->msg, SB_MSG_MAX);
+    if (j->ok || !singbox_running()) vpn_forget();
 }
 
 /* Another profile while the VPN is on: see vpnswitch.h. */
@@ -278,7 +309,7 @@ static void work_vpn_restart(long_job *j)
     ops.ctx = v;
     v->job  = j;
     if (ensure_rule_set(j)) j->ok = vpn_switch(&ops, j->msg, SB_MSG_MAX);
-    plans_wipe(v);
+    finish_plan(j, v);
 }
 
 static void done_vpn(HWND hwnd, long_job *j)
@@ -287,9 +318,9 @@ static void done_vpn(HWND hwnd, long_job *j)
 
     /* A switch counts only once the new profile runs; until then, and after
        a failure, the list shows the one in use. */
-    if (v && v->switching) {
+    if (j->n1 || (v && v->switching)) {
         if (j->ok) {
-            g_prof.active = v->target;
+            g_prof.active = j->n2;
             if (!profiles_save(&g_prof))
                 problem(hwnd, L"Сервер переключён, но сохранить выбор не удалось");
         }
@@ -366,22 +397,38 @@ static long_job *vpn_job(HWND hwnd, job_work work, int target)
         HANDLE           h;
         int              n = 0;
 
-        if (root_file(L"list\\applications\\active", dir, MAX_PATH * 2) &&
-            root_file(L"list\\applications\\active\\*.json", mask, MAX_PATH * 2)) {
+        int valid = root_file(L"list\\applications\\active", dir, MAX_PATH * 2) &&
+                    root_file(L"list\\applications\\active\\*.json", mask, MAX_PATH * 2);
+        if (valid) {
             h = FindFirstFileW(mask, &fd);
-            if (h != INVALID_HANDLE_VALUE) {
+            if (h == INVALID_HANDLE_VALUE) {
+                DWORD error = GetLastError();
+                valid = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+            } else {
                 do {
+                    int i;
                     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                    if (n >= 32) break;
-                    if (FAILED(StringCchPrintfW(full, MAX_PATH * 2, L"%s\\%s",
-                                                dir, fd.cFileName))) continue;
-                    if (WideCharToMultiByte(CP_UTF8, 0, full, -1, v->overlay[n],
-                                            MAX_PATH * 2, NULL, NULL) == 0) continue;
-                    v->overlay_ptr[n] = v->overlay[n];
+                    if (n >= APPS_MAX ||
+                        FAILED(StringCchPrintfW(full, MAX_PATH * 2, L"%s\\%s", dir, fd.cFileName)) ||
+                        !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1,
+                                             v->overlay[n], sizeof v->overlay[n], NULL, NULL)) {
+                        valid = 0;
+                        break;
+                    }
+                    /* First match wins. Sort by UTF-8 bytes, independent of locale. */
+                    for (i = n; i && strcmp(v->overlay_ptr[i - 1], v->overlay[n]) > 0; i--)
+                        v->overlay_ptr[i] = v->overlay_ptr[i - 1];
+                    v->overlay_ptr[i] = v->overlay[n];
                     n++;
                 } while (FindNextFileW(h, &fd));
+                if (GetLastError() != ERROR_NO_MORE_FILES) valid = 0;
                 FindClose(h);
             }
+        }
+        if (!valid) {
+            job_free(j);
+            problem(hwnd, L"Не удалось прочитать все активные наборы программ. Проверьте пути и лимит 128 файлов.");
+            return NULL;
         }
         v->overlay_count = n;
     }
@@ -455,6 +502,7 @@ void act_vpn(HWND hwnd)
         job_start(hwnd, L"Выключение VPN…", job_new(work_vpn_off, done_vpn));
         return;
     }
+    if (g_sub_busy || g_installing) return;
     j = vpn_job(hwnd, work_vpn_on, g_prof.active);
     if (j) job_start(hwnd, L"Включение VPN…", j);
 }

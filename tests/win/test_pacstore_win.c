@@ -82,6 +82,38 @@ int main(void)
     CHECK(file_has("list\\pac\\01.pac", "secret-one") == 0);
     CHECK(file_has("list\\pac\\01.pac", "example.test") == 0);
 
+    /* A damaged journal must not erase the first file before failing. */
+    {
+        char invalid[PAC_ITEMS_MAX + 4];
+        pac_store back;
+        FILE *f = fopen("list\\pac\\pending", "wb");
+        memset(invalid, '0', PAC_ITEMS_MAX);
+        invalid[1] = '?';
+        memcpy(invalid + PAC_ITEMS_MAX, "PAC1", 4);
+        CHECK(f != NULL);
+        if (f) {
+            CHECK(fwrite(invalid, 1, sizeof invalid, f) == sizeof invalid);
+            fclose(f);
+            CHECK(!pacstore_load(&back));
+            CHECK(exists(L"list\\pac\\01.pac"));
+            CHECK(DeleteFileW(L"list\\pac\\pending"));
+        }
+    }
+
+    /* The second replacement fails. Neither change may survive. */
+    {
+        HANDLE locked = CreateFileW(L"list\\pac\\02.pac", GENERIC_READ, FILE_SHARE_READ,
+                                    NULL, OPEN_EXISTING, 0, NULL);
+        pac_store back;
+        CHECK(locked != INVALID_HANDLE_VALUE);
+        s.items[0].enabled = 0;
+        CHECK(!pacstore_save(&s));
+        CloseHandle(locked);
+        CHECK(pacstore_load(&back) && back.count == 2 && back.items[0].enabled);
+        pacstore_free(&back);
+        s.items[0].enabled = 1;
+    }
+
     /* 3. One removed: its file goes, the rest reads back. */
     free(s.items[1].text); s.items[1].text = NULL; s.count = 1;
     CHECK(pacstore_save(&s));
