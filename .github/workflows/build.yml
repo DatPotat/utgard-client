@@ -131,7 +131,7 @@ jobs:
           archive="sing-box-1.14.1-windows-${{ matrix.arch }}"
           curl -fsSL -o core.zip "https://github.com/SagerNet/sing-box/releases/download/v1.14.1/$archive.zip"
           echo "${{ matrix.sha }}  core.zip" | sha256sum -c -
-          unzip -q core.zip
+          powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath 'core.zip' -DestinationPath '.' -ErrorAction Stop"
           core=$(cygpath -m "$PWD/$archive/sing-box.exe")
           cd win-tests
           ./pac_win.exe
